@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod docs;
+pub mod file_text;
 
 #[cfg(test)]
 mod agent_tests;
@@ -9,6 +10,8 @@ mod benchmark_tests;
 
 #[cfg(test)]
 mod docs_tests;
+#[cfg(test)]
+mod file_text_tests;
 
 #[cfg(test)]
 mod risk_scoring_tests;
@@ -34,6 +37,7 @@ pub use docs::{
     DocsCapsule, DocsCapsuleStats, DocsTargetKind, LinkReference, OutgoingLinksReport,
     RelatedDocSymbol, StaleDocHit, StaleDocsReport, StaleDocsStats,
 };
+pub use file_text::{rank_files_by_text, FileTextHit};
 
 // ── Project Rules Detection ──────────────────────────────────────────
 

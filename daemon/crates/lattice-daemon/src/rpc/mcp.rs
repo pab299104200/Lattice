@@ -3922,6 +3922,15 @@ impl McpHandler {
                     PREPARE_CHANGE_DOC_LIMIT,
                 );
                 add_doc_referenced_code(&mut capsule_for_bundle, &docs_report);
+                // Files whose text uses the request's rare words, as grep
+                // would find them; symbol-name matches alone miss code such as
+                // a `readyz` endpoint or a `daily_quota_minutes` field.
+                let text_hits = lattice_core::intelligence::rank_files_by_text(
+                    engine.graph(),
+                    &query_for_docs,
+                    TEXT_RANKED_PIVOT_FILES + TEXT_RANKED_CONTEXT_FILES,
+                );
+                add_text_ranked_code(&mut capsule_for_bundle, &text_hits);
                 let compact_bundle = prepare_change(
                     engine.graph(),
                     &capsule_for_bundle,
@@ -3949,6 +3958,9 @@ impl McpHandler {
                 if !docs_targeted {
                     remove_markdown_from_bundle(&mut bundle);
                 }
+                let text_ranked: Vec<&str> =
+                    text_hits.iter().map(|hit| hit.file.as_str()).collect();
+                fuse_bundle_with_text_ranking(&mut bundle, &text_ranked);
                 // Scored inside the job: the index borrows the graph snapshot
                 // this closure owns, and only the rendered section escapes.
                 let health_presentation =
@@ -11039,9 +11051,9 @@ fn select_workflow_budget(
                 WorkflowBudget::Full
             } else if tool_name == "prepare_change" {
                 // The bundle (code, governing docs, tests, memory) is the
-                // point of prepare_change; a single anchor is only sent when
-                // the caller asks for `tiny`.
-                WorkflowBudget::Compact
+                // point of prepare_change: it is sent at the full budget,
+                // fitted to the cap, unless the caller asks for less.
+                WorkflowBudget::Full
             } else if workflow_is_high_confidence(tool_name, value) || pruning_profile.prefer_tiny {
                 WorkflowBudget::Tiny
             } else {
@@ -12160,6 +12172,111 @@ fn task_targets_docs(task: &str, entry_files: &[String]) -> bool {
     [".md", "readme", "docs/", "changelog"]
         .iter()
         .any(|marker| lower.contains(marker))
+}
+
+/// Reorder a bundle's files and symbols by reciprocal rank fusion of its own
+/// file order and the text ranking.
+/// Files outside one list get only the other list's term.
+fn fuse_bundle_with_text_ranking(
+    bundle: &mut lattice_core::intelligence::TaskBundle,
+    text_ranked: &[&str],
+) {
+    if text_ranked.is_empty() {
+        return;
+    }
+    let primary_len = bundle.primary_files.len();
+    let mut files: Vec<lattice_core::intelligence::FileRecommendation> =
+        std::mem::take(&mut bundle.primary_files);
+    files.append(&mut bundle.secondary_files);
+    let text_rank: HashMap<&str, usize> = text_ranked
+        .iter()
+        .enumerate()
+        .map(|(index, file)| (*file, index + 1))
+        .collect();
+    let fused: HashMap<String, f64> = files
+        .iter()
+        .enumerate()
+        .map(|(index, file)| {
+            let mut score = 1.0 / (RRF_K + (index + 1) as f64);
+            if let Some(rank) = text_rank.get(file.file.as_str()) {
+                score += 1.0 / (RRF_K + *rank as f64);
+            }
+            (file.file.clone(), score)
+        })
+        .collect();
+    let score_of = |file: &str| fused.get(file).copied().unwrap_or(0.0);
+    // Stable sorts: ties keep the bundle's own order.
+    files.sort_by(|a, b| {
+        score_of(&b.file)
+            .partial_cmp(&score_of(&a.file))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    bundle.secondary_files = files.split_off(primary_len.min(files.len()));
+    bundle.primary_files = files;
+    bundle.symbols.sort_by(|a, b| {
+        score_of(&b.file)
+            .partial_cmp(&score_of(&a.file))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+}
+
+/// The usual reciprocal-rank-fusion constant.
+const RRF_K: f64 = 60.0;
+
+/// Text-ranked files added to the code query: the first enter as pivots, the
+/// next as supporting context. Scores are relative to the top text match, so
+/// agreement with the name ranking adds up and a weak text match stays weak.
+const TEXT_RANKED_PIVOT_FILES: usize = 2;
+const TEXT_RANKED_CONTEXT_FILES: usize = 3;
+const TEXT_RANKED_MAX_SCORE: f64 = 1.0;
+
+fn add_text_ranked_code(
+    capsule: &mut lattice_core::query::ContextCapsule,
+    hits: &[lattice_core::intelligence::FileTextHit],
+) {
+    let Some(top) = hits
+        .first()
+        .map(|hit| hit.score)
+        .filter(|score| *score > 0.0)
+    else {
+        return;
+    };
+    for (rank, hit) in hits.iter().enumerate() {
+        let Some(symbol) = hit.best_symbol.clone() else {
+            continue;
+        };
+        let score = TEXT_RANKED_MAX_SCORE * hit.score / top;
+        let reason = format!(
+            "file text matches {}",
+            hit.matched
+                .iter()
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if rank < TEXT_RANKED_PIVOT_FILES {
+            capsule.pivots.push(lattice_core::query::PivotNode {
+                symbol,
+                kind: hit.best_kind.clone(),
+                file: hit.file.clone(),
+                line: hit.best_line,
+                source: String::new(),
+                score,
+                reason,
+            });
+        } else {
+            capsule.context.push(lattice_core::query::ContextNode {
+                symbol,
+                kind: hit.best_kind.clone(),
+                file: hit.file.clone(),
+                line: hit.best_line,
+                skeleton: String::new(),
+                relationship: reason,
+                score,
+            });
+        }
+    }
 }
 
 /// Code symbols named by the top governing doc sections, added to the code
@@ -14023,6 +14140,78 @@ mod tests {
         assert_eq!(seeded[0]["content"], "prior repo pattern");
     }
 
+    /// Round 3: the text ranker alone found the right file in the top 5 for
+    /// 45 of 52 dev prompts, but the bundle found it for 44: text-ranked files
+    /// at rank 3-5 entered only as supporting context and name-matched pivots
+    /// outranked them. Reciprocal rank fusion of the bundle's file order and
+    /// the text order lets agreement between the two signals win.
+    #[test]
+    fn bundle_files_and_symbols_follow_the_fused_name_and_text_ranking() {
+        let file = |name: &str| FileRecommendation {
+            file: name.to_string(),
+            score: 1.0,
+            confidence_band: "medium".to_string(),
+            evidence: Vec::new(),
+            reasons: Vec::new(),
+        };
+        let symbol = |name: &str, file: &str| SymbolRecommendation {
+            symbol: name.to_string(),
+            symbol_handle: None,
+            kind: "fn".to_string(),
+            file: file.to_string(),
+            line: 1,
+            role: "pivot".to_string(),
+            score: 1.0,
+            confidence_band: "medium".to_string(),
+            evidence: Vec::new(),
+        };
+        let mut bundle = TaskBundle {
+            query: String::new(),
+            intent: QueryIntent::FixBug,
+            overview: String::new(),
+            suggested_expand: None,
+            primary_files: vec![file("a.py"), file("b.py")],
+            secondary_files: vec![file("c.py"), file("d.py")],
+            symbols: vec![
+                symbol("a1", "a.py"),
+                symbol("b1", "b.py"),
+                symbol("c1", "c.py"),
+                symbol("a2", "a.py"),
+            ],
+            tests: Vec::new(),
+            test_gaps: Vec::new(),
+            matched_rules: Vec::new(),
+            memories: Vec::new(),
+            memory_highlights: Vec::new(),
+            risks: Vec::new(),
+            rationale: Vec::new(),
+            stats: None,
+        };
+        let text = ["c.py", "e.py", "b.py"];
+
+        super::fuse_bundle_with_text_ranking(&mut bundle, &text);
+
+        let files: Vec<&str> = bundle
+            .primary_files
+            .iter()
+            .chain(&bundle.secondary_files)
+            .map(|f| f.file.as_str())
+            .collect();
+        // b: 1/62 + 1/63; c: 1/63 + 1/61; a: 1/61 only; d: 1/64 only.
+        assert_eq!(files, vec!["c.py", "b.py", "a.py", "d.py"]);
+        assert_eq!(
+            bundle.primary_files.len(),
+            2,
+            "the primary/secondary split keeps its size"
+        );
+        let symbols: Vec<&str> = bundle.symbols.iter().map(|s| s.symbol.as_str()).collect();
+        assert_eq!(
+            symbols,
+            vec!["c1", "b1", "a1", "a2"],
+            "symbols follow their file, stable within it"
+        );
+    }
+
     #[test]
     fn test_seed_from_task_bundle_includes_stable_and_legacy_handles() {
         let symbol_handle = SymbolId {
@@ -15035,8 +15224,10 @@ mod tests {
     /// Eagle re-run: in an agent session with 6+ workflow calls, every
     /// compact-mode `prepare_change` without a budget collapsed to `tiny`
     /// (260 tokens, one file) because the session profile set `prefer_tiny`.
-    /// The bundle is the point of `prepare_change`, so the profile may trim it
-    /// to compact but not to a single anchor unless the caller asks.
+    /// The bundle is the point of `prepare_change`: without a requested budget
+    /// it is delivered at the full budget (fitted to the cap), not trimmed to
+    /// a single anchor or to compact. Round 2: compact (850 tokens) left long
+    /// prompts with one code file after the governing docs.
     #[test]
     fn session_profile_does_not_collapse_prepare_change_to_tiny() {
         let metadata = super::WorkflowRunMetadata {
@@ -15054,7 +15245,7 @@ mod tests {
             |tool: &str| super::select_workflow_budget(tool, &value, &metadata, &options, profile);
         assert!(matches!(
             budget("prepare_change"),
-            super::WorkflowBudget::Compact
+            super::WorkflowBudget::Full
         ));
         // Other tools keep the learned preference.
         assert!(matches!(

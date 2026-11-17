@@ -72,6 +72,18 @@ struct DocsFixture {
 
 impl DocsFixture {
     fn new(suffix: &str) -> Self {
+        Self::with_files(
+            suffix,
+            &[
+                ("docs/functional/policy-engine.md", SPEC),
+                ("docs/plans/implementation-plan.md", PLAN),
+                ("server/policy/evaluator.py", EVALUATOR),
+                ("server/session/counter.py", COUNTER),
+            ],
+        )
+    }
+
+    fn with_files(suffix: &str, files: &[(&str, &str)]) -> Self {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -81,12 +93,7 @@ impl DocsFixture {
         std::fs::write(workspace_root.join(".git/HEAD"), "ref: refs/heads/main\n")
             .expect("git head");
         let mut builder = GraphBuilder::new();
-        for (path, source) in [
-            ("docs/functional/policy-engine.md", SPEC),
-            ("docs/plans/implementation-plan.md", PLAN),
-            ("server/policy/evaluator.py", EVALUATOR),
-            ("server/session/counter.py", COUNTER),
-        ] {
+        for (path, source) in files {
             builder.add_file(parse_file(path, source).expect("fixture parses"));
         }
         let handler = McpHandler::new(
@@ -209,6 +216,58 @@ async fn code_named_by_the_governing_doc_is_still_ranked() {
     assert!(
         code_files.iter().all(|file| !is_markdown(file)),
         "docs stay out of the code lists, got {code_files:?}"
+    );
+}
+
+/// Eagle evaluation, round 2: code was ranked by symbol names, and grep over
+/// the prompt's own words found the right file more often. A file whose text
+/// uses the request's rare words must reach the code answer even when another
+/// file's names match the request's common words.
+#[tokio::test]
+async fn code_whose_text_matches_the_request_is_ranked_beside_name_matches() {
+    let fixture = DocsFixture::with_files(
+        "text-rank",
+        &[
+            (
+                "server/app.py",
+                r#"
+def readyz(store):
+    """Readiness: report the database store as ok or degraded, always HTTP 200,
+    so an outage does not pull a node out of the load balancer."""
+    return {"store": "ok" if store.ping() else "degraded"}
+"#,
+            ),
+            (
+                "server/api/checks.py",
+                r#"
+def check_error_response(error):
+    return {"error": str(error)}
+
+def return_check_result(result):
+    return result
+"#,
+            ),
+        ],
+    );
+    let payload = parse_tool_payload(
+        &fixture
+            .call(json!({
+                "task": "make the readiness check return an error when the database can't be \
+                         reached so the load balancer pulls that node out",
+                "render": "json",
+                "budget": "full"
+            }))
+            .await,
+    );
+    let pivot_files: Vec<&str> = payload["ranked_pivots"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["file"].as_str())
+        .collect();
+    assert!(
+        pivot_files.first() == Some(&"server/app.py"),
+        "the readiness endpoint's file leads the code answer, got {pivot_files:?}: {payload}"
     );
 }
 
