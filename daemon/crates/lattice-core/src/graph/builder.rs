@@ -197,6 +197,23 @@ impl GraphBuilder {
                             .and_then(|ids| ids.first().cloned())
                     });
 
+                    // A bare lower-case word in a doc's backticks (`push`,
+                    // `status`) is usually prose, not a reference. Resolving
+                    // it to whatever variable or constant shares the name
+                    // links a spec to unrelated UI state, so only link such
+                    // words to definitions (functions, classes, types).
+                    let prose_word_to_value = file.language == Language::Markdown
+                        && is_bare_prose_word(ref_name)
+                        && target.as_ref().is_some_and(|id| {
+                            matches!(
+                                kind_lookup.get(id),
+                                Some(SymbolKind::Variable | SymbolKind::Constant)
+                            )
+                        });
+                    if prose_word_to_value {
+                        continue;
+                    }
+
                     if let Some(target_id) = target {
                         // Don't create self-loops
                         if target_id != symbol.id {
@@ -214,6 +231,14 @@ impl GraphBuilder {
 
         graph
     }
+}
+
+/// A single lower-case word with no code punctuation, e.g. `push` or `status`.
+fn is_bare_prose_word(reference: &str) -> bool {
+    !reference.is_empty()
+        && reference
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
 }
 
 fn resolve_document_link_target(

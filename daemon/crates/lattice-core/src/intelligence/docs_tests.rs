@@ -270,3 +270,161 @@ fn test_get_docs_capsule_handles_unicode_markdown_previews() {
         "expected unicode markdown section to be returned without panicking"
     );
 }
+
+/// A small repo shaped like the Eagle evaluation: one functional spec whose
+/// section states the governing rule, a long implementation plan with a
+/// progress log full of generic task words, and a coding-standard template.
+fn build_ranking_graph() -> crate::graph::CodeGraph {
+    let spec = r#"
+# Functional Design: Policy Engine
+
+## 3. Evaluation
+
+`evaluate_policy()` is a pure function of the resolved policy and the logon context.
+
+### 3.1 Explicit non-responsibility
+
+The evaluator does not enforce `max_concurrent_sessions`. The cap is shared state and is
+enforced atomically by the session counter, fail-open when the store is unavailable.
+"#;
+    let plan = r#"
+# Implementation Plan
+
+## Progress log
+
+- Task 1 complete: server tests, design docs, files, change plan, review, working set.
+- Task 2 complete: policy model, session tests, evaluator tests, docs updated, plan files.
+- Task 3 complete: orchestrator change, server files, design review, tests, lessons, rules.
+- Task 4 complete: UI files, API change, tests, docs, plan, server, review, working set.
+- Task 5 complete: change audit, tests, files, design docs, server, plan, rules, lessons.
+"#;
+    let template = r#"
+# Coding Standard
+
+## Testing
+
+Write tests for every change. Keep files small, review the design, update the docs and
+the plan, follow the rules, and record lessons for the working set.
+"#;
+    let code = r#"
+def evaluate_policy(policy, ctx):
+    return None
+"#;
+    let mut builder = GraphBuilder::new();
+    builder.add_file(parse_file("docs/functional/policy-engine.md", spec).unwrap());
+    builder.add_file(parse_file("docs/plans/implementation-plan.md", plan).unwrap());
+    builder.add_file(parse_file("Templates/coding.md", template).unwrap());
+    builder.add_file(parse_file("server/policy/evaluator.py", code).unwrap());
+    builder.build()
+}
+
+const LONG_AGENT_TASK: &str = "I am preparing a change to the logon policy evaluator in the \
+auth server. Background: when a user is at their concurrent session cap the server does all \
+the MFA work first and only then denies the logon, which wastes the approval tap. My plan is \
+to add a check for max_concurrent_sessions inside evaluate_policy, returning a deny with a \
+clear reason. I will need to touch the context model, the orchestrator, and the tests, and \
+review how this interacts with the session counter. Please show me the files involved, any \
+design rules or documented decisions about where the cap is enforced, and past lessons and \
+tests that cover the cap behavior before I change the evaluator.";
+
+/// Eagle evaluation D3: for long agent prompts the plan's progress log or a
+/// template ranked first in 8/8 cases and the governing spec section was never
+/// returned, because every generic word scored the same as a rare one, long
+/// sections were not length-normalised, and matching was by substring.
+#[test]
+fn long_agent_prompts_rank_the_governing_spec_section_first() {
+    let graph = build_ranking_graph();
+    let report = get_docs_capsule(&graph, LONG_AGENT_TASK, &[], &[], 6);
+    let ranked: Vec<String> = report
+        .docs
+        .iter()
+        .map(|doc| format!("{}#{}", doc.file, doc.symbol))
+        .collect();
+    let position = |entry: &str| ranked.iter().position(|r| r == entry);
+    let governing = position("docs/functional/policy-engine.md#3.1 Explicit non-responsibility")
+        .unwrap_or_else(|| panic!("governing section must be returned, got {ranked:?}"));
+    // The Eagle pass bar is a governing section in the top 3. The parent
+    // "3. Evaluation" section may outrank it because it names evaluate_policy.
+    assert!(
+        governing < 3,
+        "governing section must be in the top 3, got {ranked:?}"
+    );
+    for noise in [
+        "docs/plans/implementation-plan.md#Progress log",
+        "Templates/coding.md#Testing",
+    ] {
+        if let Some(noise_position) = position(noise) {
+            assert!(
+                noise_position > governing,
+                "{noise} must rank below the governing section, got {ranked:?}"
+            );
+        }
+    }
+    let mut unique = ranked.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(
+        unique.len(),
+        ranked.len(),
+        "no location twice, got {ranked:?}"
+    );
+}
+
+/// Eagle evaluation D4: a byte-identical copy (an iCloud "name 2.md" conflict
+/// file) took a second result slot and outranked the original.
+#[test]
+fn identical_doc_copies_are_returned_once_preferring_the_original_path() {
+    let body = "# Coverage Gaps\n\n## Break-glass recovery\n\nA break-glass code is single use.\n";
+    let mut builder = GraphBuilder::new();
+    builder.add_file(parse_file("docs/architecture/coverage 2.md", body).unwrap());
+    builder.add_file(parse_file("docs/architecture/coverage.md", body).unwrap());
+    let graph = builder.build();
+
+    let report = get_docs_capsule(&graph, "break-glass code single use", &[], &[], 6);
+    let sections: Vec<&str> = report
+        .docs
+        .iter()
+        .filter(|doc| doc.symbol == "Break-glass recovery")
+        .map(|doc| doc.file.as_str())
+        .collect();
+    assert_eq!(
+        sections,
+        vec!["docs/architecture/coverage.md"],
+        "one copy, the original, got {sections:?}"
+    );
+}
+
+/// Eagle evaluation D5: bare prose words in backticks (`push`, `status`) were
+/// linked to unrelated UI constants of the same name.
+#[test]
+fn bare_prose_words_do_not_link_to_unrelated_constants() {
+    let doc = r#"
+# Notifications
+
+## Push flow
+
+The agent sends a `push` and reads the `status`, then calls `require_client_certificate`.
+"#;
+    let ui = "export const push = 'push';\nexport const status = 'ok';\n";
+    let server = "def require_client_certificate(request):\n    return request\n";
+    let mut builder = GraphBuilder::new();
+    builder.add_file(parse_file("docs/functional/push.md", doc).unwrap());
+    builder.add_file(parse_file("ui/src/Toast.ts", ui).unwrap());
+    builder.add_file(parse_file("server/security/deps.py", server).unwrap());
+    let graph = builder.build();
+
+    let report = get_docs_capsule(&graph, "push flow", &[], &[], 6);
+    let related: Vec<&str> = report
+        .related_symbols
+        .iter()
+        .map(|symbol| symbol.symbol.as_str())
+        .collect();
+    assert!(
+        related.contains(&"require_client_certificate"),
+        "code-shaped reference must still link, got {related:?}"
+    );
+    assert!(
+        !related.contains(&"push") && !related.contains(&"status"),
+        "bare prose words must not link to constants, got {related:?}"
+    );
+}

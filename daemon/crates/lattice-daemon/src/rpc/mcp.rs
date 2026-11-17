@@ -5859,42 +5859,15 @@ impl McpHandler {
         let effective_token_cap = response_options
             .max_tokens
             .unwrap_or_else(|| default_workflow_token_cap(budget));
-        // Health yields before the answer does. It is evidence *about* the
-        // response, so an over-cap payload sheds its health citations first and
-        // only downgrades the whole delivery mode if that was not enough --
-        // otherwise an annotation would decide how much of the answer a caller
-        // receives. The section keeps its availability and counts, so a trimmed
-        // section still cannot be mistaken for a clean one.
-        if approx_value_tokens(&value) > effective_token_cap {
-            if let Some(object) = value.as_object_mut() {
-                prune_health_section(object, 0);
-            }
-        }
-        // Current workflow bundles carry audit and legacy structured
-        // projections alongside the public ranked projection. Shed those
-        // duplicates before downgrading the answer to tiny mode, so a compact
-        // budget that can hold a relevant memory does not lose that lesson.
-        let supporting_projections_trimmed = if approx_value_tokens(&value) > effective_token_cap {
-            trim_workflow_v2_supporting_projections(&mut value, effective_token_cap)
-        } else {
-            false
-        };
-        let mut truncated =
-            supporting_projections_trimmed || approx_value_tokens(&value) > effective_token_cap;
-        if truncated {
-            if !matches!(budget, WorkflowBudget::Tiny) {
-                budget = WorkflowBudget::Tiny;
-                apply_workflow_budget(
-                    tool_name,
-                    &mut value,
-                    budget,
-                    pruning_profile,
-                    &mut metadata,
-                );
-                attach_agent_retrieval_guidance(tool_name, &mut value);
-            }
-            trim_value_for_token_budget(&mut value, effective_token_cap);
-        }
+        let (fitted_budget, mut truncated) = fit_workflow_value_to_cap(
+            tool_name,
+            &mut value,
+            budget,
+            effective_token_cap,
+            pruning_profile,
+            &mut metadata,
+        );
+        budget = fitted_budget;
 
         let mut wire_format = select_workflow_wire_format(
             response_options,
@@ -5967,7 +5940,19 @@ impl McpHandler {
                 wire_format,
             )
         {
-            trim_final_workflow_projection(&mut value);
+            // Make room for the lesson. Keep the top ranked item if the lesson
+            // still fits beside it; otherwise the lesson wins, as before.
+            let listed_before = ranked_list_lengths(&value);
+            trim_final_workflow_projection(&mut value, true);
+            if !self.workflow_memory_delivery_preview_fits(
+                &value,
+                effective_token_cap,
+                response_options.render,
+                wire_format,
+            ) {
+                trim_final_workflow_projection(&mut value, false);
+            }
+            record_omitted_items(&mut value, listed_before);
             set_workflow_truncated(&mut value);
             refresh_workflow_approx_tokens(&mut value, response_options.render, wire_format);
         }
@@ -5981,13 +5966,12 @@ impl McpHandler {
         .await;
         refresh_workflow_approx_tokens(&mut value, response_options.render, wire_format);
 
-        if rendered_workflow_text_tokens(&value, response_options.render, wire_format)
-            > effective_token_cap
-        {
-            trim_final_workflow_projection(&mut value);
-            set_workflow_truncated(&mut value);
-            refresh_workflow_approx_tokens(&mut value, response_options.render, wire_format);
-        }
+        fit_rendered_workflow_projection(
+            &mut value,
+            effective_token_cap,
+            response_options.render,
+            wire_format,
+        );
 
         if rendered_workflow_text_tokens(&value, response_options.render, wire_format)
             > effective_token_cap
@@ -11772,27 +11756,172 @@ fn trim_value_for_token_budget(value: &mut Value, max_tokens: usize) {
     }
 }
 
-fn trim_workflow_v2_supporting_projections(value: &mut Value, max_tokens: usize) -> bool {
+/// Fit an assembled workflow value under its token cap. Returns the budget the
+/// answer is delivered under and whether anything was cut.
+fn fit_workflow_value_to_cap(
+    tool_name: &str,
+    value: &mut Value,
+    mut budget: WorkflowBudget,
+    effective_token_cap: usize,
+    pruning_profile: SessionPruningProfile,
+    metadata: &mut WorkflowRunMetadata,
+) -> (WorkflowBudget, bool) {
+    // Fields attached after this fit (workflow and budget metadata, memory
+    // delivery receipts) count against the same cap. Fitting to the cap
+    // exactly let a borderline answer pass here and then fail the final
+    // rendered-text check, where the last-resort trim used to delete every
+    // ranked item. Leave room for them.
+    let target = effective_token_cap.saturating_sub(workflow_fit_headroom(effective_token_cap));
+    if approx_value_tokens(value) <= target {
+        return (budget, false);
+    }
+    let listed_before = ranked_list_lengths(value);
+
+    // Health yields before the answer does. It is evidence *about* the
+    // response, so an over-cap payload sheds its health citations first and
+    // only downgrades the whole delivery mode if that was not enough --
+    // otherwise an annotation would decide how much of the answer a caller
+    // receives. The section keeps its availability and counts, so a trimmed
+    // section still cannot be mistaken for a clean one.
+    if let Some(object) = value.as_object_mut() {
+        prune_health_section(object, 0);
+    }
+
+    // Shrink in order of least information lost: duplicated audit and legacy
+    // projections first (all of it stays behind the context handle), then
+    // per-item detail, then the ranked lists from the bottom. The ranked lists
+    // are never emptied here and the requested budget is kept.
+    if shrink_workflow_value(value, target) {
+        record_omitted_items(value, listed_before);
+        return (budget, true);
+    }
+
+    // Even one item per list does not fit: fall back to the tiny shape.
+    if !matches!(budget, WorkflowBudget::Tiny) {
+        budget = WorkflowBudget::Tiny;
+        apply_workflow_budget(tool_name, value, budget, pruning_profile, metadata);
+        attach_agent_retrieval_guidance(tool_name, value);
+    }
+    trim_value_for_token_budget(value, effective_token_cap);
+    record_omitted_items(value, listed_before);
+    (budget, true)
+}
+
+/// Room reserved for fields attached after the fit, scaled to the cap.
+fn workflow_fit_headroom(cap: usize) -> usize {
+    (cap / 8).min(120)
+}
+
+fn object_tokens(object: &serde_json::Map<String, Value>) -> usize {
+    serde_json::to_string(object)
+        .map(|serialized| serialized.len() / 4)
+        .unwrap_or(usize::MAX)
+        .max(1)
+}
+
+fn array_field_len(object: &serde_json::Map<String, Value>, key: &str) -> usize {
+    object
+        .get(key)
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len)
+}
+
+/// `(ranked_pivots, relevant_context)` lengths as currently delivered.
+fn ranked_list_lengths(value: &Value) -> (usize, usize) {
+    value.as_object().map_or((0, 0), |object| {
+        (
+            array_field_len(object, "ranked_pivots"),
+            array_field_len(object, "relevant_context"),
+        )
+    })
+}
+
+/// State how many ranked items the budget left out, so an overview such as
+/// "Found 6 ranked pivots" is never contradicted silently by what was sent.
+fn record_omitted_items(value: &mut Value, before: (usize, usize)) {
+    let (pivots, context) = ranked_list_lengths(value);
+    let omitted_pivots = before.0.saturating_sub(pivots);
+    let omitted_context = before.1.saturating_sub(context);
+    if let Some(object) = value.as_object_mut() {
+        if omitted_pivots == 0 && omitted_context == 0 {
+            object.remove("omitted_items");
+            return;
+        }
+        object.insert(
+            "omitted_items".to_string(),
+            json!({
+                "ranked_pivots": omitted_pivots,
+                "relevant_context": omitted_context,
+                "reason": "response budget; expand the context_handle for the rest"
+            }),
+        );
+    }
+}
+
+/// Shrink a workflow value until it fits `target` tokens, losing the least
+/// information first. Returns whether it fits. Never empties the ranked lists.
+fn shrink_workflow_value(value: &mut Value, target: usize) -> bool {
     let Some(object) = value.as_object_mut() else {
         return false;
     };
-
-    let before = object.len();
-
-    truncate_array_field(object, "ranked_pivots", 1);
-    truncate_array_field(object, "relevant_context", 1);
-    truncate_array_field(object, "stable_handles", 1);
-    truncate_array_field(object, "verification_commands", 1);
-    object.remove("event_episodes");
-    object.remove("workflow_record");
-    object.remove("render_choice");
-    object.remove("completed_stages");
-    object.remove("omitted_stages");
-
-    if approx_value_tokens(&Value::Object(object.clone())) > max_tokens {
-        object.remove("structured_payload");
+    if object_tokens(object) <= target {
+        return true;
     }
-    object.len() != before
+
+    for key in [
+        "event_episodes",
+        "workflow_record",
+        "render_choice",
+        "completed_stages",
+        "omitted_stages",
+    ] {
+        object.remove(key);
+    }
+    if object_tokens(object) <= target {
+        return true;
+    }
+    // `structured_payload` duplicates the ranked public projection and stays
+    // available through the stable context handle.
+    object.remove("structured_payload");
+    if object_tokens(object) <= target {
+        return true;
+    }
+
+    strip_array_object_field(object, "ranked_pivots", "relevance_breakdown");
+    truncate_array_field(object, "verification_commands", 3);
+    if object_tokens(object) <= target {
+        return true;
+    }
+    shorten_array_object_string_field(object, "ranked_pivots", "inclusion_reason", 120);
+    shorten_array_object_string_field(object, "relevant_context", "inclusion_reason", 120);
+    shorten_array_object_string_field(object, "relevant_context", "summary", 120);
+
+    // Shorten the ranked lists from the bottom. Supporting context yields
+    // before pivots; each list keeps at least its top item.
+    loop {
+        if object_tokens(object) <= target {
+            return true;
+        }
+        let pivots = array_field_len(object, "ranked_pivots");
+        let context = array_field_len(object, "relevant_context");
+        let key = if context > 1 && context >= pivots {
+            "relevant_context"
+        } else if pivots > 1 {
+            "ranked_pivots"
+        } else if context > 1 {
+            "relevant_context"
+        } else {
+            break;
+        };
+        if let Some(items) = object.get_mut(key).and_then(Value::as_array_mut) {
+            items.pop();
+        }
+        let shown =
+            array_field_len(object, "ranked_pivots") + array_field_len(object, "relevant_context");
+        truncate_array_field(object, "stable_handles", shown.max(1));
+    }
+    truncate_array_field(object, "verification_commands", 1);
+    object_tokens(object) <= target
 }
 
 fn rendered_workflow_text_tokens(
@@ -11813,7 +11942,11 @@ fn rendered_workflow_text_tokens(
     bytes.div_ceil(4).max(1)
 }
 
-fn trim_final_workflow_projection(value: &mut Value) {
+/// Final projection trim. With `keep_top_items`, the top ranked pivot and the
+/// top context item survive so the answer still names where to look; without
+/// it (used only when even that cannot fit, or to make room for a lesson) the
+/// ranked lists are removed and `omitted_items` reports them.
+fn trim_final_workflow_projection(value: &mut Value, keep_top_items: bool) {
     let Some(object) = value.as_object_mut() else {
         return;
     };
@@ -11824,10 +11957,43 @@ fn trim_final_workflow_projection(value: &mut Value) {
     object.remove("memory_empty_rationale");
     object.remove("last_completed_stage");
     object.remove("verification_commands");
-    object.remove("ranked_pivots");
-    object.remove("relevant_context");
-    object.remove("stable_handles");
+    if keep_top_items {
+        truncate_array_field(object, "ranked_pivots", 1);
+        truncate_array_field(object, "relevant_context", 1);
+        truncate_array_field(object, "stable_handles", 1);
+        strip_array_object_field(object, "ranked_pivots", "relevance_breakdown");
+    } else {
+        object.remove("ranked_pivots");
+        object.remove("relevant_context");
+        object.remove("stable_handles");
+    }
     truncate_string_field(object, "overview", 48);
+}
+
+/// Last-resort fit, measured on the text the caller receives.
+fn fit_rendered_workflow_projection(
+    value: &mut Value,
+    effective_token_cap: usize,
+    render: WorkflowRenderMode,
+    wire_format: WorkflowWireFormat,
+) {
+    let over = |value: &Value| {
+        rendered_workflow_text_tokens(value, render, wire_format) > effective_token_cap
+    };
+    if !over(value) {
+        return;
+    }
+    let listed_before = ranked_list_lengths(value);
+    // Shorten before deleting: keep as many top-ranked items as fit.
+    if !shrink_workflow_value(value, effective_token_cap) || over(value) {
+        trim_final_workflow_projection(value, true);
+        if over(value) {
+            trim_final_workflow_projection(value, false);
+        }
+    }
+    record_omitted_items(value, listed_before);
+    set_workflow_truncated(value);
+    refresh_workflow_approx_tokens(value, render, wire_format);
 }
 
 fn set_workflow_truncated(value: &mut Value) {
@@ -14259,6 +14425,170 @@ mod tests {
         super::synchronize_nested_workflow_memories(&mut value);
         assert!(!value.to_string().contains("shown content"));
         assert!(!value.to_string().contains("shown full content"));
+    }
+
+    /// A workflow value shaped like a real prepare_change bundle: six ranked
+    /// pivots and six context items (each carrying a relevance breakdown), plus
+    /// large duplicated audit and legacy projections.
+    fn oversized_workflow_value() -> Value {
+        let pivot = |i: usize| {
+            json!({
+                "identity": {"kind": "LegacyHandle", "value": format!("symbol_id:sym_{i}")},
+                "kind": "symbol",
+                "label": format!("sym_{i}"),
+                "file": format!("src/module_{i}.py"),
+                "symbol": format!("sym_{i}"),
+                "line": i + 1,
+                "score": 1.0 - i as f64 / 10.0,
+                "inclusion_reason": "matches exact symbol phrase",
+                "relevance_breakdown": {
+                    "explanation": "x".repeat(240),
+                    "ranking_signals": {"exact_identifier_match": 0.9, "graph_proximity_to_anchors": 0.8}
+                }
+            })
+        };
+        let context = |i: usize| {
+            json!({
+                "identity": {"kind": "File", "value": {"repo_relative_path": format!("src/ctx_{i}.py")}},
+                "kind": "file",
+                "label": format!("src/ctx_{i}.py"),
+                "file": format!("src/ctx_{i}.py"),
+                "summary": "supporting symbol",
+                "inclusion_reason": "supporting symbol"
+            })
+        };
+        json!({
+            "overview": "Found 6 ranked pivots and 6 supporting context items.",
+            "ranked_pivots": (0..6).map(pivot).collect::<Vec<_>>(),
+            "relevant_context": (0..6).map(context).collect::<Vec<_>>(),
+            "stable_handles": (0..6).map(|i| format!("file_id:src/module_{i}.py")).collect::<Vec<_>>(),
+            "verification_commands": (0..6).map(|i| format!("pytest tests/test_{i}.py")).collect::<Vec<_>>(),
+            "event_episodes": [{"summary": "e".repeat(800)}],
+            "workflow_record": {"inputs": "w".repeat(1600)},
+            "render_choice": {"mode": "full", "reason": "requested"},
+            "structured_payload": {"primary_files": [], "notes": "p".repeat(12_000)}
+        })
+    }
+
+    fn test_run_metadata() -> super::WorkflowRunMetadata {
+        super::WorkflowRunMetadata {
+            delivery_mode: "full".to_string(),
+            wire_format: "standard".to_string(),
+            single_anchor_used: false,
+            _mode_reason: String::new(),
+            semantic_fallback_used: false,
+            outcome_memory_reuse_count: 0,
+        }
+    }
+
+    /// D1 (Eagle evaluation): an over-cap answer was cut to ONE pivot and ONE
+    /// context item and re-labelled `tiny`, even when the caller asked for
+    /// `budget: full`, because the ranked lists were truncated before the
+    /// duplicated audit/legacy projections were dropped. Dropping the
+    /// duplicates alone fits here, so the caller must keep the ranked answer
+    /// and the budget it asked for.
+    #[test]
+    fn over_cap_answer_sheds_duplicates_before_cutting_the_ranked_lists() {
+        let mut value = oversized_workflow_value();
+        let mut metadata = test_run_metadata();
+        let (budget, truncated) = super::fit_workflow_value_to_cap(
+            "prepare_change",
+            &mut value,
+            super::WorkflowBudget::Full,
+            super::FULL_WORKFLOW_TOKEN_CAP,
+            super::SessionPruningProfile::default(),
+            &mut metadata,
+        );
+
+        assert!(
+            truncated,
+            "duplicates were removed, so the answer is truncated"
+        );
+        assert_eq!(
+            budget.as_str(),
+            "full",
+            "an explicit full budget must be honoured"
+        );
+        assert!(value.get("structured_payload").is_none());
+        assert!(value.get("workflow_record").is_none());
+        assert_eq!(
+            value["ranked_pivots"].as_array().map(Vec::len),
+            Some(6),
+            "{value}"
+        );
+        assert_eq!(
+            value["relevant_context"].as_array().map(Vec::len),
+            Some(6),
+            "{value}"
+        );
+        assert!(super::approx_value_tokens(&value) <= super::FULL_WORKFLOW_TOKEN_CAP);
+    }
+
+    /// When even the de-duplicated answer is over cap, the ranked lists are
+    /// shortened from the bottom, never emptied, and the shortfall is stated.
+    #[test]
+    fn over_cap_ranked_lists_are_shortened_from_the_bottom_and_the_shortfall_reported() {
+        let mut value = oversized_workflow_value();
+        let mut metadata = test_run_metadata();
+        let cap = 700;
+        let (_, truncated) = super::fit_workflow_value_to_cap(
+            "prepare_change",
+            &mut value,
+            super::WorkflowBudget::Compact,
+            cap,
+            super::SessionPruningProfile::default(),
+            &mut metadata,
+        );
+
+        assert!(truncated);
+        let pivots = value["ranked_pivots"].as_array().expect("pivots kept");
+        assert!(
+            pivots.len() >= 2,
+            "more than one pivot should fit in 700 tokens: {value}"
+        );
+        assert_eq!(
+            pivots[0]["symbol"], "sym_0",
+            "the top-ranked pivot is kept first"
+        );
+        let shown_pivots = pivots.len() as u64;
+        assert_eq!(
+            value["omitted_items"]["ranked_pivots"].as_u64(),
+            Some(6 - shown_pivots),
+            "the overview says 6; the shortfall must be explicit: {value}"
+        );
+        assert!(super::approx_value_tokens(&value) <= cap);
+    }
+
+    /// D2 (Eagle evaluation): when the rendered text was over cap at the last
+    /// step, every ranked item was deleted while the overview still said
+    /// "Found N ranked pivots". The last-resort fit must keep the top item.
+    #[test]
+    fn last_resort_fit_keeps_the_top_ranked_item() {
+        let mut value = oversized_workflow_value();
+        if let Some(object) = value.as_object_mut() {
+            object.remove("structured_payload");
+            object.remove("workflow_record");
+            object.remove("event_episodes");
+        }
+        super::fit_rendered_workflow_projection(
+            &mut value,
+            600,
+            super::WorkflowRenderMode::Json,
+            super::WorkflowWireFormat::Standard,
+        );
+        let pivots = value["ranked_pivots"].as_array().expect("top pivot kept");
+        assert!(!pivots.is_empty());
+        assert_eq!(pivots[0]["symbol"], "sym_0");
+        assert!(
+            super::rendered_workflow_text_tokens(
+                &value,
+                super::WorkflowRenderMode::Json,
+                super::WorkflowWireFormat::Standard
+            ) <= 600
+        );
+        assert!(value["relevant_context"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty()));
     }
 
     #[test]
@@ -17128,13 +17458,19 @@ export function sendGreeting(): string {
                 .and_then(Value::as_str)
                 .is_some_and(|action| !action.is_empty() && action.len() <= 96));
         }
-        assert_eq!(
-            payload
-                .get("budget")
-                .or_else(|| payload.get("bg"))
-                .and_then(|value| value.as_str()),
-            Some("tiny")
+        // A compact request stays bounded. It used to be forced to `tiny`
+        // whenever duplicated projections were shed (Eagle evaluation D1);
+        // now it keeps `compact` when the de-duplicated answer fits. Either
+        // way the reported budget must match the delivery mode.
+        let budget = payload
+            .get("budget")
+            .or_else(|| payload.get("bg"))
+            .and_then(|value| value.as_str());
+        assert!(
+            matches!(budget, Some("compact" | "tiny")),
+            "expected a bounded budget, got {budget:?}"
         );
+        assert_eq!(budget, delivery_mode, "budget and delivery mode must agree");
         assert!(payload
             .get("budget_max_tokens")
             .or_else(|| payload.get("bmt"))
