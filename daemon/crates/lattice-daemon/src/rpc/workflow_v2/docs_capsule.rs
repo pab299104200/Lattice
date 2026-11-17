@@ -2,7 +2,25 @@ use super::{
     event_episodes, file_identity, stable_handles, workflow_record, ContextItem, Pivot,
     RenderChoice, RiskNote, StableIdentity, WorkflowBundle, WorkflowRenderChoice, WorkflowRequest,
 };
-use lattice_core::intelligence::DocsCapsule;
+use lattice_core::intelligence::{DocHit, DocsCapsule};
+
+/// Project one ranked doc section as a workflow pivot.
+pub fn doc_pivot(doc: &DocHit) -> Pivot {
+    Pivot {
+        identity: StableIdentity::LegacyHandle(format!("doc:{}#{}", doc.file, doc.line)),
+        kind: "doc_primary".to_string(),
+        label: doc.symbol.clone(),
+        file: Some(doc.file.clone()),
+        symbol: Some(doc.symbol.clone()),
+        line: Some(doc.line),
+        score: doc.score,
+        inclusion_reason: doc.reasons.join("; "),
+        relevance_summary: None,
+        relevance_breakdown: None,
+        relevance_detail_handle: None,
+        relevance_detail_focus: None,
+    }
+}
 
 /// Build a workflow-v2 docs capsule payload.
 pub fn build_bundle(
@@ -31,24 +49,7 @@ pub fn build_bundle(
             "Selected {} relevant documentation sections.",
             report.docs.len()
         ),
-        ranked_pivots: report
-            .docs
-            .iter()
-            .map(|doc| Pivot {
-                identity: StableIdentity::LegacyHandle(format!("doc:{}#{}", doc.file, doc.line)),
-                kind: "doc_primary".to_string(),
-                label: doc.symbol.clone(),
-                file: Some(doc.file.clone()),
-                symbol: Some(doc.symbol.clone()),
-                line: Some(doc.line),
-                score: doc.score,
-                inclusion_reason: doc.reasons.join("; "),
-                relevance_summary: None,
-                relevance_breakdown: None,
-                relevance_detail_handle: None,
-                relevance_detail_focus: None,
-            })
-            .collect(),
+        ranked_pivots: report.docs.iter().map(doc_pivot).collect(),
         relevant_context: report
             .related_symbols
             .iter()

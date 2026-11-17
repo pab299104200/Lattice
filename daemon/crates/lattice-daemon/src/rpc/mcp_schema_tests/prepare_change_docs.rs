@@ -1,0 +1,194 @@
+//! `prepare_change` returns the governing doc sections next to the code.
+//!
+//! Eagle evaluation: docs mode ranked the governing spec section in the top 3
+//! for 7/8 long prompts, but `prepare_change` never called the docs ranker.
+//! Its only doc results were Markdown nodes that leaked into the code pivots,
+//! such as a plan's "Progress log", and the default Markdown render showed no
+//! doc at all.
+
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use lattice_core::graph::builder::GraphBuilder;
+use lattice_core::indexer::Indexer;
+use lattice_core::memory::MemoryStore;
+use lattice_core::parser::parse_file;
+use lattice_core::query::QueryEngine;
+use lattice_core::storage::GraphStore;
+use serde_json::{json, Value};
+use tokio::sync::Mutex;
+
+use super::super::mcp::McpHandler;
+use super::{call_args, parse_tool_payload};
+use crate::rpc::server::RequestHandler;
+
+const SPEC: &str = r#"
+# Functional Design: Policy Engine
+
+## 3. Evaluation
+
+`evaluate_policy()` is a pure function of the resolved policy and the logon context.
+
+### 3.1 Explicit non-responsibility
+
+The evaluator does not enforce `max_concurrent_sessions`. The cap is shared state and is
+enforced atomically by the session counter, fail-open when the store is unavailable.
+"#;
+
+const PLAN: &str = r#"
+# Implementation Plan
+
+## Progress log
+
+- Task 1 complete: policy evaluator tests, session counter, design docs, change plan.
+- Task 2 complete: evaluate policy model, session tests, evaluator tests, docs updated.
+- Task 3 complete: orchestrator change, concurrent session cap review, tests, lessons.
+"#;
+
+const EVALUATOR: &str = r#"
+def evaluate_policy(policy, ctx):
+    if ctx.blocked:
+        return _deny("blocked")
+    return None
+
+def _deny(reason):
+    return reason
+"#;
+
+const COUNTER: &str = r#"
+class SessionCounter:
+    def acquire(self, username, session_id, cap):
+        return True
+"#;
+
+const TASK: &str = "Add a max_concurrent_sessions check inside evaluate_policy so a user at \
+their concurrent session cap is denied by the policy evaluator";
+
+struct DocsFixture {
+    handler: McpHandler,
+    workspace_root: std::path::PathBuf,
+}
+
+impl DocsFixture {
+    fn new(suffix: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let workspace_root = std::env::temp_dir().join(format!("lattice-pc-docs-{suffix}-{nanos}"));
+        std::fs::create_dir_all(workspace_root.join(".git")).expect("git directory");
+        std::fs::write(workspace_root.join(".git/HEAD"), "ref: refs/heads/main\n")
+            .expect("git head");
+        let mut builder = GraphBuilder::new();
+        for (path, source) in [
+            ("docs/functional/policy-engine.md", SPEC),
+            ("docs/plans/implementation-plan.md", PLAN),
+            ("server/policy/evaluator.py", EVALUATOR),
+            ("server/session/counter.py", COUNTER),
+        ] {
+            builder.add_file(parse_file(path, source).expect("fixture parses"));
+        }
+        let handler = McpHandler::new(
+            Arc::new(Mutex::new(QueryEngine::new(builder.build(), None))),
+            Arc::new(Mutex::new(Indexer::new(workspace_root.clone()))),
+            Arc::new(Mutex::new(
+                MemoryStore::open_in_memory().expect("memory store"),
+            )),
+            Arc::new(Mutex::new(
+                GraphStore::open_in_memory().expect("graph store"),
+            )),
+            Arc::new(std::sync::OnceLock::new()),
+            None,
+            workspace_root.clone(),
+            workspace_root.join("context_handles.json"),
+            format!("session-{suffix}"),
+            None,
+            vec![workspace_root.clone()],
+            Arc::new(AtomicBool::new(false)),
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
+        Self {
+            handler,
+            workspace_root,
+        }
+    }
+
+    async fn call(&self, arguments: Value) -> Value {
+        self.handler
+            .handle("tools/call", call_args("prepare_change", arguments))
+            .await
+            .unwrap_or_else(|error| panic!("prepare_change failed: {error:?}"))
+    }
+}
+
+impl Drop for DocsFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.workspace_root);
+    }
+}
+
+fn is_markdown(file: &str) -> bool {
+    file.ends_with(".md")
+}
+
+#[tokio::test]
+async fn prepare_change_returns_governing_doc_sections_beside_the_code() {
+    let fixture = DocsFixture::new("json");
+    let payload = parse_tool_payload(
+        &fixture
+            .call(json!({"task": TASK, "render": "json", "budget": "full"}))
+            .await,
+    );
+
+    let docs: Vec<String> = payload["docs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("prepare_change must return a docs list: {payload}"))
+        .iter()
+        .map(|doc| {
+            format!(
+                "{}#{}",
+                doc["file"].as_str().unwrap_or(""),
+                doc["symbol"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
+    let governing = "docs/functional/policy-engine.md#3.1 Explicit non-responsibility";
+    assert!(
+        docs.iter().take(3).any(|doc| doc == governing),
+        "governing section in the top 3 docs, got {docs:?}"
+    );
+
+    for list in ["ranked_pivots", "relevant_context"] {
+        for item in payload[list].as_array().into_iter().flatten() {
+            let file = item["file"].as_str().unwrap_or("");
+            assert!(
+                !is_markdown(file),
+                "{list} is the code answer; docs belong in `docs`, got {file}: {payload}"
+            );
+        }
+    }
+    assert!(
+        payload["ranked_pivots"]
+            .as_array()
+            .is_some_and(|pivots| pivots.iter().any(|p| p["symbol"] == "evaluate_policy")),
+        "code answer still names evaluate_policy: {payload}"
+    );
+}
+
+#[tokio::test]
+async fn default_markdown_render_names_the_governing_doc() {
+    let fixture = DocsFixture::new("markdown");
+    let response = fixture.call(json!({"task": TASK})).await;
+    let text = response["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        text.contains("Governing doc: `docs/functional/policy-engine.md` § 3.1 Explicit"),
+        "the default render must name the governing doc section, got:\n{text}"
+    );
+    assert!(
+        text.contains("server/policy/evaluator.py"),
+        "the default render must point at the code, got:\n{text}"
+    );
+}

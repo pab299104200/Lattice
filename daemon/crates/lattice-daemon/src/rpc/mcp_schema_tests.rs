@@ -13,6 +13,7 @@
 mod context_memory_lifecycle;
 mod context_relevance_lifecycle;
 mod payload_scorecard;
+mod prepare_change_docs;
 mod render_modes;
 mod round_trip;
 pub(crate) mod tool_list;

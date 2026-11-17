@@ -1283,5 +1283,65 @@ fn forced_post_scoring_deadline_returns_ranked_checkpoint() {
     assert!(!capsule.pivots.is_empty() || !capsule.context.is_empty());
 }
 
+/// Eagle evaluation, case 8: "Where do quotas get checked" returned nothing,
+/// because `daily_quota_minutes` is a model field. It appears only in class
+/// and function bodies, and plain words were matched against names and
+/// signatures only. `rg` finds it by text.
+#[test]
+fn plain_words_found_only_in_code_bodies_still_seed_the_capsule() {
+    use crate::graph::builder::GraphBuilder;
+    use crate::parser::parse_file;
+
+    let models = r#"
+class Policy(BaseModel):
+    name: str
+    daily_quota_minutes: int | None = None
+
+class OriginRule(BaseModel):
+    cidr: str
+"#;
+    let evaluator = r#"
+def evaluate_policy(policy, ctx):
+    if policy.daily_quota_minutes is not None and ctx.consumed_today_minutes >= policy.daily_quota_minutes:
+        return _deny("quota exhausted")
+    return None
+
+def _deny(reason):
+    return reason
+"#;
+    let other = r#"
+def format_timestamp(value):
+    return str(value)
+
+def build_router(app):
+    return app
+"#;
+    let mut builder = GraphBuilder::new();
+    builder.add_file(parse_file("server/policy/models.py", models).unwrap());
+    builder.add_file(parse_file("server/policy/evaluator.py", evaluator).unwrap());
+    builder.add_file(parse_file("server/utils.py", other).unwrap());
+    let mut engine = QueryEngine::new(builder.build(), None);
+
+    let capsule = engine.query(
+        "Where do quotas get checked and how would I add a monthly quota",
+        None,
+        false,
+    );
+    let files: Vec<&str> = capsule
+        .pivots
+        .iter()
+        .map(|pivot| pivot.file.as_str())
+        .chain(capsule.context.iter().map(|node| node.file.as_str()))
+        .collect();
+    assert!(
+        files.contains(&"server/policy/evaluator.py") || files.contains(&"server/policy/models.py"),
+        "body-only matches must seed the capsule, got {files:?}"
+    );
+    assert!(
+        !files.contains(&"server/utils.py"),
+        "unrelated code must not be returned, got {files:?}"
+    );
+}
+
 #[path = "benchmark_tests.rs"]
 mod benchmark_tests;

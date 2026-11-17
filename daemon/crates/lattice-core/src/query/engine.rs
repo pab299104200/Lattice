@@ -830,7 +830,19 @@ impl QueryEngine {
                 // "flexible") → capped. But "get_password_hash" has only 1 unmatched
                 // ("hash") → no penalty. The 2+ threshold prevents collateral damage
                 // to descriptive names while catching wrong-subsystem matches.
-                if unmatched_strong_parts(&node.name, &scoring_q_words) >= 2 {
+                // A keyword seed with no query word in its name, signature or
+                // path was found by its body (`body_word_fallback`); its name
+                // cannot match the query by construction, so the cap would
+                // always discard it.
+                let body_only_seed = embedding.is_none()
+                    && seed_hit_ids.contains(id)
+                    && !has_keyword_coherence(
+                        &node.name,
+                        &node.signature,
+                        &node.file,
+                        &scoring_q_words,
+                    );
+                if !body_only_seed && unmatched_strong_parts(&node.name, &scoring_q_words) >= 2 {
                     score = score.min(0.04);
                 }
 
@@ -2038,6 +2050,19 @@ impl QueryEngine {
             }
         }
 
+        // Names and signatures found almost nothing: look in code bodies for
+        // the query's rare words. Model fields such as `daily_quota_minutes`
+        // and string constants live only there.
+        eprintln!("DBG kw query_words={query_words:?} scored={}", scored.len());
+        if scored.len() < BODY_FALLBACK_MIN_HITS {
+            let hits = body_word_fallback(&all_nodes, &query_words, prefer_markdown_results);
+            for (id, score) in hits {
+                if !scored.iter().any(|(existing, _)| *existing == id) {
+                    scored.push((id, score));
+                }
+            }
+        }
+
         // Sort by score descending, then by name ascending for deterministic ordering.
         // Without a tiebreaker, symbols at the same score flap in/out across runs.
         scored.sort_by(|a, b| {
@@ -2457,6 +2482,92 @@ pub(super) fn query_prefers_markdown_results(query: &str) -> bool {
                 || token.starts_with("docs/")
                 || token.ends_with(".md")
         })
+}
+
+/// `keyword_fallback` reads code bodies only when names and signatures yield
+/// fewer seeds than this, so ordinary queries keep their ranking and cost.
+const BODY_FALLBACK_MIN_HITS: usize = 3;
+/// Highest score a body-only match reaches; name and signature matches stay ahead.
+const BODY_FALLBACK_MAX_SCORE: f64 = 0.3;
+
+fn fold_plural(word: &str) -> &str {
+    if word.len() > 4 && word.ends_with('s') && !word.ends_with("ss") {
+        &word[..word.len() - 1]
+    } else {
+        word
+    }
+}
+
+/// Score nodes whose bodies contain the query's rare plain words that no
+/// symbol name or signature contains. A word is rare when it occurs in at
+/// least one body and in at most 2% of them (or 8, for small graphs); common
+/// words would match half the repository.
+fn body_word_fallback(
+    nodes: &[&GraphNode],
+    query_words: &[&str],
+    prefer_markdown_results: bool,
+) -> Vec<(SymbolId, f64)> {
+    let mut words: Vec<&str> = query_words
+        .iter()
+        .filter(|word| word.len() >= 4 && !word.contains('_'))
+        .map(|word| fold_plural(word))
+        .collect();
+    words.sort_unstable();
+    words.dedup();
+    if words.is_empty() {
+        return Vec::new();
+    }
+
+    let candidates: Vec<(&GraphNode, String)> = nodes
+        .iter()
+        .filter(|node| prefer_markdown_results || !is_markdown_node(node))
+        .map(|node| (*node, node.body.to_lowercase()))
+        .collect();
+    let total = candidates.len().max(1) as f64;
+    let rare_limit = (candidates.len() / 50).max(8);
+    let weighted: Vec<(&str, f64)> = words
+        .iter()
+        // Words that name or signature matching can already see were scored
+        // (and possibly rejected) there; the body pass only fills the gap.
+        .filter(|word| {
+            !nodes.iter().any(|node| {
+                node.name.to_lowercase().contains(*word)
+                    || node.signature.to_lowercase().contains(*word)
+            })
+        })
+        .filter_map(|word| {
+            let df = candidates
+                .iter()
+                .filter(|(_, body)| body.contains(word))
+                .count();
+            (df > 0 && df <= rare_limit).then(|| (*word, (total / df as f64).ln().max(0.1)))
+        })
+        .collect();
+    let max_possible: f64 = weighted.iter().map(|(_, idf)| idf).sum();
+    eprintln!(
+        "DBG words={words:?} weighted={weighted:?} n={}",
+        candidates.len()
+    );
+    if max_possible <= 0.0 {
+        return Vec::new();
+    }
+
+    candidates
+        .iter()
+        .filter_map(|(node, body)| {
+            let matched: f64 = weighted
+                .iter()
+                .filter(|(word, _)| body.contains(word))
+                .map(|(_, idf)| idf)
+                .sum();
+            (matched > 0.0).then(|| {
+                (
+                    node.id.clone(),
+                    BODY_FALLBACK_MAX_SCORE * matched / max_possible,
+                )
+            })
+        })
+        .collect()
 }
 
 fn extract_query_terms(query: &str) -> Vec<String> {

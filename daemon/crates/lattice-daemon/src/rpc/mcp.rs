@@ -3889,12 +3889,20 @@ impl McpHandler {
             )
             .await?;
         let outcome_memory_reuse_count = count_outcome_memory_reuse(&capsule.memories);
+        // Docs are ranked by the docs ranker and returned in `docs`. Unless the
+        // task is about the docs themselves, Markdown nodes that the code query
+        // picked up stay out of the code answer.
+        let docs_targeted = task_targets_docs(query, &entry_files);
+        if !docs_targeted {
+            remove_markdown_from_capsule(&mut capsule);
+        }
         let entry_files_for_bundle = entry_files.clone();
         let entry_symbols_for_bundle = entry_symbols.clone();
         let capsule_for_bundle = capsule.clone();
+        let query_for_docs = query.to_string();
         let git_intelligence = self.git_intelligence_snapshot();
         let published_health = self.published_health_facts();
-        let (bundle, delivery_mode, mode_reason, health_presentation) = match self
+        let (bundle, delivery_mode, mode_reason, health_presentation, docs_report) = match self
             .run_query_job(move || {
                 // Built once per request rather than once per bundle mode: a
                 // score walks every input weight and the index ranks the whole
@@ -3916,7 +3924,7 @@ impl McpHandler {
                 );
                 let (delivery_mode, mode_reason) =
                     select_task_bundle_mode(requested_mode, &compact_bundle);
-                let bundle = if matches!(delivery_mode, BundleMode::Full) {
+                let mut bundle = if matches!(delivery_mode, BundleMode::Full) {
                     prepare_change(
                         engine.graph(),
                         &capsule_for_bundle,
@@ -3929,11 +3937,27 @@ impl McpHandler {
                 } else {
                     compact_bundle
                 };
+                if !docs_targeted {
+                    remove_markdown_from_bundle(&mut bundle);
+                }
                 // Scored inside the job: the index borrows the graph snapshot
                 // this closure owns, and only the rendered section escapes.
                 let health_presentation =
                     change_set_health_presentation(Some(&health), task_bundle_change_set(&bundle));
-                (bundle, delivery_mode, mode_reason, health_presentation)
+                let docs_report = get_docs_capsule(
+                    engine.graph(),
+                    &query_for_docs,
+                    &entry_files_for_bundle,
+                    &entry_symbols_for_bundle,
+                    PREPARE_CHANGE_DOC_LIMIT,
+                );
+                (
+                    bundle,
+                    delivery_mode,
+                    mode_reason,
+                    health_presentation,
+                    docs_report,
+                )
             })
             .await
         {
@@ -3980,11 +4004,19 @@ impl McpHandler {
         )
         .await;
         attach_health_presentation(&mut workflow_bundle.structured_payload, health_presentation);
+        let answer = workflow_v2::prepare_change::PrepareChangeAnswer {
+            bundle: workflow_bundle,
+            docs: docs_report
+                .docs
+                .iter()
+                .map(workflow_v2::docs_capsule::doc_pivot)
+                .collect(),
+        };
 
         self.serialize_workflow_with_context_handle(
             "prepare_change",
             args,
-            workflow_bundle,
+            answer,
             &handle.legacy_handle,
             "prepare_change",
             &metadata,
@@ -11003,6 +11035,11 @@ fn select_workflow_budget(
         WorkflowBudget::Auto => {
             if metadata.delivery_mode == "full" {
                 WorkflowBudget::Full
+            } else if tool_name == "prepare_change" {
+                // The bundle (code, governing docs, tests, memory) is the
+                // point of prepare_change; a single anchor is only sent when
+                // the caller asks for `tiny`.
+                WorkflowBudget::Compact
             } else if workflow_is_high_confidence(tool_name, value) || pruning_profile.prefer_tiny {
                 WorkflowBudget::Tiny
             } else {
@@ -11830,19 +11867,20 @@ fn array_field_len(object: &serde_json::Map<String, Value>, key: &str) -> usize 
 /// answers use `ranked_pivots` / `relevant_context`; subsystem answers use
 /// `key_symbols` / `key_files` / `tests`. Primary lists are the answer and
 /// keep their top item; supporting lists yield first.
-const PRIMARY_RANKED_LISTS: [&str; 2] = ["ranked_pivots", "key_symbols"];
+const PRIMARY_RANKED_LISTS: [&str; 3] = ["ranked_pivots", "key_symbols", "docs"];
 const SUPPORTING_RANKED_LISTS: [&str; 3] = ["relevant_context", "key_files", "tests"];
-const RANKED_LISTS: [&str; 5] = [
+const RANKED_LISTS: [&str; 6] = [
     "ranked_pivots",
     "key_symbols",
+    "docs",
     "relevant_context",
     "key_files",
     "tests",
 ];
 
 /// Lengths of `RANKED_LISTS` as currently delivered.
-fn ranked_list_lengths(value: &Value) -> [usize; 5] {
-    let mut lengths = [0; 5];
+fn ranked_list_lengths(value: &Value) -> [usize; 6] {
+    let mut lengths = [0; 6];
     if let Some(object) = value.as_object() {
         for (length, key) in lengths.iter_mut().zip(RANKED_LISTS) {
             *length = array_field_len(object, key);
@@ -11854,7 +11892,7 @@ fn ranked_list_lengths(value: &Value) -> [usize; 5] {
 /// Lengths of `RANKED_LISTS` before any budget cut: what is delivered plus
 /// what an earlier fit stage already reported omitted. Snapshot this before a
 /// fit stage so later stages add to the count instead of overwriting it.
-fn ranked_list_totals(value: &Value) -> [usize; 5] {
+fn ranked_list_totals(value: &Value) -> [usize; 6] {
     let mut totals = ranked_list_lengths(value);
     for (total, key) in totals.iter_mut().zip(RANKED_LISTS) {
         *total += value
@@ -11868,7 +11906,7 @@ fn ranked_list_totals(value: &Value) -> [usize; 5] {
 
 /// State how many ranked items the budget left out, so an overview such as
 /// "Found 6 ranked pivots" is never contradicted silently by what was sent.
-fn record_omitted_items(value: &mut Value, before: [usize; 5]) {
+fn record_omitted_items(value: &mut Value, before: [usize; 6]) {
     let after = ranked_list_lengths(value);
     let Some(object) = value.as_object_mut() else {
         return;
@@ -12091,6 +12129,47 @@ fn fit_rendered_workflow_projection(
         trim_final_workflow_projection(value, false);
         finish(value);
     }
+}
+
+/// Governing doc sections returned beside a `prepare_change` code answer.
+const PREPARE_CHANGE_DOC_LIMIT: usize = 3;
+
+fn is_markdown_path(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx")
+}
+
+/// Whether a change request is about the docs themselves (so Markdown files
+/// are edit targets, not reference material).
+fn task_targets_docs(task: &str, entry_files: &[String]) -> bool {
+    if entry_files.iter().any(|file| is_markdown_path(file)) {
+        return true;
+    }
+    let lower = task.to_ascii_lowercase();
+    [".md", "readme", "docs/", "changelog"]
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// File-path scoring can still rank a Markdown file as a code target; the
+/// docs ranker owns docs in a `prepare_change` answer.
+fn remove_markdown_from_bundle(bundle: &mut lattice_core::intelligence::TaskBundle) {
+    bundle
+        .primary_files
+        .retain(|file| !is_markdown_path(&file.file));
+    bundle
+        .secondary_files
+        .retain(|file| !is_markdown_path(&file.file));
+    bundle
+        .symbols
+        .retain(|symbol| !is_markdown_path(&symbol.file));
+}
+
+fn remove_markdown_from_capsule(capsule: &mut lattice_core::query::ContextCapsule) {
+    capsule
+        .pivots
+        .retain(|pivot| !is_markdown_path(&pivot.file));
+    capsule.context.retain(|node| !is_markdown_path(&node.file));
 }
 
 /// Tokens `fit_rendered_workflow_projection` keeps free for the
@@ -14880,6 +14959,44 @@ mod tests {
             pivots[0]["identity"].is_object(),
             "expansion identity kept: {value}"
         );
+    }
+
+    /// Eagle re-run: in an agent session with 6+ workflow calls, every
+    /// compact-mode `prepare_change` without a budget collapsed to `tiny`
+    /// (260 tokens, one file) because the session profile set `prefer_tiny`.
+    /// The bundle is the point of `prepare_change`, so the profile may trim it
+    /// to compact but not to a single anchor unless the caller asks.
+    #[test]
+    fn session_profile_does_not_collapse_prepare_change_to_tiny() {
+        let metadata = super::WorkflowRunMetadata {
+            delivery_mode: "compact".to_string(),
+            ..test_run_metadata()
+        };
+        let options =
+            super::parse_workflow_response_options(&json!({"render": "json"})).expect("options");
+        let profile = super::SessionPruningProfile {
+            prefer_tiny: true,
+            ..Default::default()
+        };
+        let value = json!({"ranked_pivots": [], "relevant_context": []});
+        let budget =
+            |tool: &str| super::select_workflow_budget(tool, &value, &metadata, &options, profile);
+        assert!(matches!(
+            budget("prepare_change"),
+            super::WorkflowBudget::Compact
+        ));
+        // Other tools keep the learned preference.
+        assert!(matches!(
+            budget("get_context_capsule"),
+            super::WorkflowBudget::Tiny
+        ));
+        // An explicit tiny request is still honoured.
+        let tiny =
+            super::parse_workflow_response_options(&json!({"budget": "tiny"})).expect("options");
+        assert!(matches!(
+            super::select_workflow_budget("prepare_change", &value, &metadata, &tiny, profile),
+            super::WorkflowBudget::Tiny
+        ));
     }
 
     #[test]
@@ -20386,6 +20503,25 @@ fn build_tool_result_summary(value: &Value) -> Option<String> {
 
     if let Some(symbol) = first_result_symbol(object) {
         lines.push(format!("- Top symbol: `{}`", symbol));
+    }
+
+    // Governing doc sections returned beside the code (`prepare_change`).
+    for doc in object_get(object, &["docs"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .take(3)
+    {
+        let file = object_get(doc, &["file", "f"]).and_then(Value::as_str);
+        let section = object_get(doc, &["symbol", "s", "label"]).and_then(Value::as_str);
+        if let (Some(file), Some(section)) = (file, section) {
+            lines.push(format!(
+                "- Governing doc: `{}` § {}",
+                file,
+                truncate_text_value(section, 80)
+            ));
+        }
     }
 
     if let Some(git_summary) = git_intelligence_summary(object) {
