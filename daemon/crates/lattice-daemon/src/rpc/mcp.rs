@@ -3890,15 +3890,13 @@ impl McpHandler {
             .await?;
         let outcome_memory_reuse_count = count_outcome_memory_reuse(&capsule.memories);
         // Docs are ranked by the docs ranker and returned in `docs`. Unless the
-        // task is about the docs themselves, Markdown nodes that the code query
-        // picked up stay out of the code answer.
+        // task is about the docs themselves, Markdown files leave the delivered
+        // code lists (below). They stay in the capsule: a governing section's
+        // links to the code it names are how a request reaches that code.
         let docs_targeted = task_targets_docs(query, &entry_files);
-        if !docs_targeted {
-            remove_markdown_from_capsule(&mut capsule);
-        }
         let entry_files_for_bundle = entry_files.clone();
         let entry_symbols_for_bundle = entry_symbols.clone();
-        let capsule_for_bundle = capsule.clone();
+        let mut capsule_for_bundle = capsule.clone();
         let query_for_docs = query.to_string();
         let git_intelligence = self.git_intelligence_snapshot();
         let published_health = self.published_health_facts();
@@ -3913,6 +3911,17 @@ impl McpHandler {
                     published_health.as_ref(),
                     false,
                 );
+                // Rank the governing docs first: the code their top sections
+                // name joins the code query's results, so a request reaches
+                // the implementing file through its spec.
+                let docs_report = get_docs_capsule(
+                    engine.graph(),
+                    &query_for_docs,
+                    &entry_files_for_bundle,
+                    &entry_symbols_for_bundle,
+                    PREPARE_CHANGE_DOC_LIMIT,
+                );
+                add_doc_referenced_code(&mut capsule_for_bundle, &docs_report);
                 let compact_bundle = prepare_change(
                     engine.graph(),
                     &capsule_for_bundle,
@@ -3944,13 +3953,6 @@ impl McpHandler {
                 // this closure owns, and only the rendered section escapes.
                 let health_presentation =
                     change_set_health_presentation(Some(&health), task_bundle_change_set(&bundle));
-                let docs_report = get_docs_capsule(
-                    engine.graph(),
-                    &query_for_docs,
-                    &entry_files_for_bundle,
-                    &entry_symbols_for_bundle,
-                    PREPARE_CHANGE_DOC_LIMIT,
-                );
                 (
                     bundle,
                     delivery_mode,
@@ -12160,6 +12162,73 @@ fn task_targets_docs(task: &str, entry_files: &[String]) -> bool {
         .any(|marker| lower.contains(marker))
 }
 
+/// Code symbols named by the top governing doc sections, added to the code
+/// query's context at a moderate score (not as anchors): at most
+/// `DOC_REFERENCED_CODE_LIMIT`, from the top `DOC_REFERENCED_SECTIONS`
+/// sections, no tests and no docs.
+const DOC_REFERENCED_SECTIONS: usize = 2;
+const DOC_REFERENCED_CODE_LIMIT: usize = 4;
+const DOC_REFERENCED_CODE_SCORE: f64 = 0.5;
+
+fn add_doc_referenced_code(
+    capsule: &mut lattice_core::query::ContextCapsule,
+    report: &lattice_core::intelligence::DocsCapsule,
+) {
+    let top_sections: Vec<String> = report
+        .docs
+        .iter()
+        .take(DOC_REFERENCED_SECTIONS)
+        .map(|doc| format!("{}:{}", doc.file, doc.symbol))
+        .collect();
+    let referenced = report
+        .related_symbols
+        .iter()
+        .filter(|symbol| {
+            symbol
+                .mentioned_from
+                .iter()
+                .any(|source| top_sections.contains(source))
+        })
+        .filter(|symbol| !is_markdown_path(&symbol.file) && !is_test_path(&symbol.file))
+        .take(DOC_REFERENCED_CODE_LIMIT);
+    for symbol in referenced {
+        let already = capsule
+            .pivots
+            .iter()
+            .any(|pivot| pivot.file == symbol.file && pivot.symbol == symbol.symbol)
+            || capsule
+                .context
+                .iter()
+                .any(|node| node.file == symbol.file && node.symbol == symbol.symbol);
+        if already {
+            continue;
+        }
+        capsule.context.push(lattice_core::query::ContextNode {
+            symbol: symbol.symbol.clone(),
+            kind: symbol.kind.clone(),
+            file: symbol.file.clone(),
+            line: symbol.line,
+            skeleton: String::new(),
+            relationship: format!(
+                "named by governing doc {}",
+                symbol.mentioned_from.first().cloned().unwrap_or_default()
+            ),
+            score: DOC_REFERENCED_CODE_SCORE,
+        });
+    }
+}
+
+fn is_test_path(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    lower.contains("/tests/")
+        || lower.starts_with("tests/")
+        || lower.contains("/test_")
+        || lower.starts_with("test_")
+        || lower.contains(".test.")
+        || lower.contains(".spec.")
+        || lower.contains("_test.")
+}
+
 /// File-path scoring can still rank a Markdown file as a code target; the
 /// docs ranker owns docs in a `prepare_change` answer.
 fn remove_markdown_from_bundle(bundle: &mut lattice_core::intelligence::TaskBundle) {
@@ -12172,13 +12241,6 @@ fn remove_markdown_from_bundle(bundle: &mut lattice_core::intelligence::TaskBund
     bundle
         .symbols
         .retain(|symbol| !is_markdown_path(&symbol.file));
-}
-
-fn remove_markdown_from_capsule(capsule: &mut lattice_core::query::ContextCapsule) {
-    capsule
-        .pivots
-        .retain(|pivot| !is_markdown_path(&pivot.file));
-    capsule.context.retain(|node| !is_markdown_path(&node.file));
 }
 
 /// Tokens `fit_rendered_workflow_projection` keeps free for the

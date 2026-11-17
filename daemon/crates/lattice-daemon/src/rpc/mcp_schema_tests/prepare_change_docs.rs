@@ -178,6 +178,40 @@ async fn prepare_change_returns_governing_doc_sections_beside_the_code() {
     );
 }
 
+/// Eagle re-run, held-out h10: removing doc nodes from the code query also
+/// removed the doc-to-code links that ranked the implementing file, because
+/// the governing section is how the request reaches code it never names.
+/// Docs leave the delivered code lists, not the scoring.
+#[tokio::test]
+async fn code_named_by_the_governing_doc_is_still_ranked() {
+    let fixture = DocsFixture::new("doc-links");
+    let payload = parse_tool_payload(
+        &fixture
+            .call(json!({
+                "task": "keep the logon decision a pure function of the resolved settings \
+                         and the logon context",
+                "render": "json",
+                "budget": "full"
+            }))
+            .await,
+    );
+    let code_files: Vec<&str> = payload["relevant_context"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(payload["ranked_pivots"].as_array().into_iter().flatten())
+        .filter_map(|item| item["file"].as_str())
+        .collect();
+    assert!(
+        code_files.contains(&"server/policy/evaluator.py"),
+        "the spec section names evaluate_policy(); its file must be ranked, got {code_files:?}: {payload}"
+    );
+    assert!(
+        code_files.iter().all(|file| !is_markdown(file)),
+        "docs stay out of the code lists, got {code_files:?}"
+    );
+}
+
 #[tokio::test]
 async fn default_markdown_render_names_the_governing_doc() {
     let fixture = DocsFixture::new("markdown");
