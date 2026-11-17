@@ -11894,6 +11894,27 @@ fn record_omitted_items(value: &mut Value, before: [usize; 5]) {
     object.insert("omitted_items".to_string(), Value::Object(omitted));
 }
 
+/// Drop per-item fields an answer can lose before it loses an item: the
+/// relevance-detail handles (the context handle still reaches them) and empty
+/// inclusion reasons. Item identity, file, symbol and line stay.
+fn strip_optional_item_detail(object: &mut serde_json::Map<String, Value>) {
+    for key in RANKED_LISTS {
+        strip_array_object_field(object, key, "relevance_detail_focus");
+        strip_array_object_field(object, key, "relevance_detail_handle");
+        if let Some(items) = object.get_mut(key).and_then(Value::as_array_mut) {
+            for item in items.iter_mut().filter_map(Value::as_object_mut) {
+                if item
+                    .get("inclusion_reason")
+                    .and_then(Value::as_str)
+                    .is_some_and(str::is_empty)
+                {
+                    item.remove("inclusion_reason");
+                }
+            }
+        }
+    }
+}
+
 /// The longest list among `keys`, as `(key, length)`.
 fn longest_list(
     object: &serde_json::Map<String, Value>,
@@ -11944,6 +11965,10 @@ fn shrink_workflow_value(value: &mut Value, target: usize) -> bool {
     shorten_array_object_string_field(object, "ranked_pivots", "inclusion_reason", 120);
     shorten_array_object_string_field(object, "relevant_context", "inclusion_reason", 120);
     shorten_array_object_string_field(object, "relevant_context", "summary", 120);
+    if object_tokens(object) <= target {
+        return true;
+    }
+    strip_optional_item_detail(object);
 
     // Shorten the ranked lists from the bottom. Supporting lists yield
     // before primary ones. The top primary item (pivot or key symbol) is
@@ -12014,6 +12039,7 @@ fn trim_final_workflow_projection(value: &mut Value, keep_top_items: bool) {
         }
         truncate_array_field(object, "stable_handles", 1);
         strip_array_object_field(object, "ranked_pivots", "relevance_breakdown");
+        strip_optional_item_detail(object);
     } else {
         for key in RANKED_LISTS {
             object.remove(key);
@@ -14782,6 +14808,78 @@ mod tests {
             .unwrap_or_else(|| panic!("top key symbol must survive: {value}"));
         assert_eq!(symbols[0]["symbol"], "sym_0", "{value}");
         assert_eq!(value["omitted_items"]["key_symbols"], 3, "{value}");
+    }
+
+    /// Eagle re-run, case 5 long: default `prepare_change` (tiny, 260 tokens)
+    /// delivered no pivots because one pivot with its per-item relevance
+    /// handles was just over the cap. Those handles are optional detail; the
+    /// pivot is the answer.
+    #[test]
+    fn tight_cap_drops_per_item_relevance_detail_before_the_top_pivot() {
+        let render = super::WorkflowRenderMode::Json;
+        let wire = super::WorkflowWireFormat::Standard;
+        let pivot = |i: usize| {
+            json!({
+                "file": "docs/architecture/identity-store.md",
+                "identity": {"kind": "LegacyHandle", "value": format!(
+                    "symbol_id:{{\"byte_offset\":{i},\"file\":\"docs/architecture/identity-store.md\",\"name\":\"Identity Store {i}\"}}"
+                )},
+                "inclusion_reason": "",
+                "kind": "symbol",
+                "label": format!("Identity Store {i}"),
+                "line": 1 + i,
+                "relevance_detail_focus": format!("relevance:pivot:{i}"),
+                "relevance_detail_handle": format!("ctx-18e8ef2f12ee34c8-{i:03}"),
+                "score": 9.5,
+                "symbol": format!("Identity Store {i}")
+            })
+        };
+        let mut value = json!({
+            "context_handle": "ctx-18e8ef2f12ee34c8-392",
+            "context_origin": "prepare_change",
+            "overview": "`server/src/mfa_auth_server/auth/identity_resolver.py` is a source module.",
+            "ranked_pivots": (0..3).map(pivot).collect::<Vec<_>>(),
+            "stable_handles": ["file_id:server/src/mfa_auth_server/auth/identity_resolver.py"],
+        });
+        let mut top_only = value.clone();
+        if let Some(object) = top_only.as_object_mut() {
+            let mut lean = pivot(0);
+            for key in [
+                "relevance_detail_focus",
+                "relevance_detail_handle",
+                "inclusion_reason",
+            ] {
+                lean.as_object_mut().unwrap().remove(key);
+            }
+            object.insert("ranked_pivots".into(), json!([lean]));
+            object.insert(
+                "omitted_items".into(),
+                json!({"ranked_pivots": 2,
+                       "reason": "response budget; expand the context_handle for the rest"}),
+            );
+            object.insert("truncated".into(), json!(true));
+        }
+        let lean_tokens = super::rendered_workflow_text_tokens(&top_only, render, wire);
+        let mut full_top = top_only.clone();
+        full_top["ranked_pivots"] = json!([pivot(0)]);
+        let full_tokens = super::rendered_workflow_text_tokens(&full_top, render, wire);
+        let cap = lean_tokens + 4;
+        assert!(full_tokens > cap, "fixture must need the lean pivot");
+
+        super::fit_rendered_workflow_projection(&mut value, cap, render, wire);
+
+        assert!(
+            super::rendered_workflow_text_tokens(&value, render, wire) <= cap,
+            "{value}"
+        );
+        let pivots = value["ranked_pivots"]
+            .as_array()
+            .unwrap_or_else(|| panic!("top pivot must survive a {cap}-token cap: {value}"));
+        assert_eq!(pivots[0]["symbol"], "Identity Store 0", "{value}");
+        assert!(
+            pivots[0]["identity"].is_object(),
+            "expansion identity kept: {value}"
+        );
     }
 
     #[test]
