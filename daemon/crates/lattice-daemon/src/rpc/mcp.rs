@@ -5942,7 +5942,7 @@ impl McpHandler {
         {
             // Make room for the lesson. Keep the top ranked item if the lesson
             // still fits beside it; otherwise the lesson wins, as before.
-            let listed_before = ranked_list_lengths(&value);
+            let listed_before = ranked_list_totals(&value);
             trim_final_workflow_projection(&mut value, true);
             if !self.workflow_memory_delivery_preview_fits(
                 &value,
@@ -11775,7 +11775,7 @@ fn fit_workflow_value_to_cap(
     if approx_value_tokens(value) <= target {
         return (budget, false);
     }
-    let listed_before = ranked_list_lengths(value);
+    let listed_before = ranked_list_totals(value);
 
     // Health yields before the answer does. It is evidence *about* the
     // response, so an over-cap payload sheds its health citations first and
@@ -11826,36 +11826,85 @@ fn array_field_len(object: &serde_json::Map<String, Value>, key: &str) -> usize 
         .map_or(0, Vec::len)
 }
 
-/// `(ranked_pivots, relevant_context)` lengths as currently delivered.
-fn ranked_list_lengths(value: &Value) -> (usize, usize) {
-    value.as_object().map_or((0, 0), |object| {
-        (
-            array_field_len(object, "ranked_pivots"),
-            array_field_len(object, "relevant_context"),
-        )
-    })
+/// Ranked lists a workflow answer can carry. `context` and `prepare_change`
+/// answers use `ranked_pivots` / `relevant_context`; subsystem answers use
+/// `key_symbols` / `key_files` / `tests`. Primary lists are the answer and
+/// keep their top item; supporting lists yield first.
+const PRIMARY_RANKED_LISTS: [&str; 2] = ["ranked_pivots", "key_symbols"];
+const SUPPORTING_RANKED_LISTS: [&str; 3] = ["relevant_context", "key_files", "tests"];
+const RANKED_LISTS: [&str; 5] = [
+    "ranked_pivots",
+    "key_symbols",
+    "relevant_context",
+    "key_files",
+    "tests",
+];
+
+/// Lengths of `RANKED_LISTS` as currently delivered.
+fn ranked_list_lengths(value: &Value) -> [usize; 5] {
+    let mut lengths = [0; 5];
+    if let Some(object) = value.as_object() {
+        for (length, key) in lengths.iter_mut().zip(RANKED_LISTS) {
+            *length = array_field_len(object, key);
+        }
+    }
+    lengths
+}
+
+/// Lengths of `RANKED_LISTS` before any budget cut: what is delivered plus
+/// what an earlier fit stage already reported omitted. Snapshot this before a
+/// fit stage so later stages add to the count instead of overwriting it.
+fn ranked_list_totals(value: &Value) -> [usize; 5] {
+    let mut totals = ranked_list_lengths(value);
+    for (total, key) in totals.iter_mut().zip(RANKED_LISTS) {
+        *total += value
+            .get("omitted_items")
+            .and_then(|items| items.get(key))
+            .and_then(Value::as_u64)
+            .map_or(0, |count| count as usize);
+    }
+    totals
 }
 
 /// State how many ranked items the budget left out, so an overview such as
 /// "Found 6 ranked pivots" is never contradicted silently by what was sent.
-fn record_omitted_items(value: &mut Value, before: (usize, usize)) {
-    let (pivots, context) = ranked_list_lengths(value);
-    let omitted_pivots = before.0.saturating_sub(pivots);
-    let omitted_context = before.1.saturating_sub(context);
-    if let Some(object) = value.as_object_mut() {
-        if omitted_pivots == 0 && omitted_context == 0 {
-            object.remove("omitted_items");
-            return;
+fn record_omitted_items(value: &mut Value, before: [usize; 5]) {
+    let after = ranked_list_lengths(value);
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    let mut omitted = serde_json::Map::new();
+    let mut any = false;
+    for ((key, before), after) in RANKED_LISTS.into_iter().zip(before).zip(after) {
+        if before == 0 {
+            continue;
         }
-        object.insert(
-            "omitted_items".to_string(),
-            json!({
-                "ranked_pivots": omitted_pivots,
-                "relevant_context": omitted_context,
-                "reason": "response budget; expand the context_handle for the rest"
-            }),
-        );
+        let count = before.saturating_sub(after);
+        any |= count > 0;
+        omitted.insert(key.to_string(), json!(count));
     }
+    if !any {
+        object.remove("omitted_items");
+        return;
+    }
+    omitted.insert(
+        "reason".to_string(),
+        json!("response budget; expand the context_handle for the rest"),
+    );
+    object.insert("omitted_items".to_string(), Value::Object(omitted));
+}
+
+/// The longest list among `keys`, as `(key, length)`.
+fn longest_list(
+    object: &serde_json::Map<String, Value>,
+    keys: &[&'static str],
+) -> (&'static str, usize) {
+    keys.iter()
+        .map(|key| (*key, array_field_len(object, key)))
+        .fold(
+            ("", 0),
+            |best, next| if next.1 > best.1 { next } else { best },
+        )
 }
 
 /// Shrink a workflow value until it fits `target` tokens, losing the least
@@ -11896,20 +11945,22 @@ fn shrink_workflow_value(value: &mut Value, target: usize) -> bool {
     shorten_array_object_string_field(object, "relevant_context", "inclusion_reason", 120);
     shorten_array_object_string_field(object, "relevant_context", "summary", 120);
 
-    // Shorten the ranked lists from the bottom. Supporting context yields
-    // before pivots; each list keeps at least its top item.
+    // Shorten the ranked lists from the bottom. Supporting lists yield
+    // before primary ones. The top primary item (pivot or key symbol) is
+    // never removed here; the last supporting item goes before it, because
+    // the primary item is the answer and the rest only supports it.
     loop {
         if object_tokens(object) <= target {
             return true;
         }
-        let pivots = array_field_len(object, "ranked_pivots");
-        let context = array_field_len(object, "relevant_context");
-        let key = if context > 1 && context >= pivots {
-            "relevant_context"
-        } else if pivots > 1 {
-            "ranked_pivots"
-        } else if context > 1 {
-            "relevant_context"
+        let (primary_key, primary_len) = longest_list(object, &PRIMARY_RANKED_LISTS);
+        let (support_key, support_len) = longest_list(object, &SUPPORTING_RANKED_LISTS);
+        let key = if support_len > 1 && support_len >= primary_len {
+            support_key
+        } else if primary_len > 1 {
+            primary_key
+        } else if support_len > 1 || (support_len == 1 && primary_len == 1) {
+            support_key
         } else {
             break;
         };
@@ -11958,13 +12009,15 @@ fn trim_final_workflow_projection(value: &mut Value, keep_top_items: bool) {
     object.remove("last_completed_stage");
     object.remove("verification_commands");
     if keep_top_items {
-        truncate_array_field(object, "ranked_pivots", 1);
-        truncate_array_field(object, "relevant_context", 1);
+        for key in RANKED_LISTS {
+            truncate_array_field(object, key, 1);
+        }
         truncate_array_field(object, "stable_handles", 1);
         strip_array_object_field(object, "ranked_pivots", "relevance_breakdown");
     } else {
-        object.remove("ranked_pivots");
-        object.remove("relevant_context");
+        for key in RANKED_LISTS {
+            object.remove(key);
+        }
         object.remove("stable_handles");
     }
     truncate_string_field(object, "overview", 48);
@@ -11983,18 +12036,40 @@ fn fit_rendered_workflow_projection(
     if !over(value) {
         return;
     }
-    let listed_before = ranked_list_lengths(value);
-    // Shorten before deleting: keep as many top-ranked items as fit.
-    if !shrink_workflow_value(value, effective_token_cap) || over(value) {
-        trim_final_workflow_projection(value, true);
-        if over(value) {
-            trim_final_workflow_projection(value, false);
-        }
+    let listed_before = ranked_list_totals(value);
+    let finish = |value: &mut Value| {
+        record_omitted_items(value, listed_before);
+        set_workflow_truncated(value);
+        refresh_workflow_approx_tokens(value, render, wire_format);
+    };
+    // Shorten before deleting: keep as many top-ranked items as fit. The
+    // omission report and truncation flag are attached after shrinking, so
+    // leave room for them.
+    let reserve = FINAL_FIT_RESERVE_TOKENS.min(effective_token_cap / 4);
+    shrink_workflow_value(value, effective_token_cap.saturating_sub(reserve));
+    finish(value);
+    if !over(value) {
+        return;
     }
-    record_omitted_items(value, listed_before);
-    set_workflow_truncated(value);
-    refresh_workflow_approx_tokens(value, render, wire_format);
+    trim_final_workflow_projection(value, true);
+    finish(value);
+    if over(value) {
+        if let Some(object) = value.as_object_mut() {
+            for key in SUPPORTING_RANKED_LISTS {
+                object.remove(key);
+            }
+        }
+        finish(value);
+    }
+    if over(value) {
+        trim_final_workflow_projection(value, false);
+        finish(value);
+    }
 }
+
+/// Tokens `fit_rendered_workflow_projection` keeps free for the
+/// `omitted_items` report and truncation flag it attaches after shrinking.
+const FINAL_FIT_RESERVE_TOKENS: usize = 48;
 
 fn set_workflow_truncated(value: &mut Value) {
     if let Some(object) = value.as_object_mut() {
@@ -14589,6 +14664,124 @@ mod tests {
         assert!(value["relevant_context"]
             .as_array()
             .is_some_and(|items| !items.is_empty()));
+    }
+
+    /// Eagle re-run: at the CLI's 260-token cap the answer came back with no
+    /// pivots, although the top pivot alone fits. Shrinking always kept one
+    /// supporting-context item, `omitted_items` was attached after the fit and
+    /// pushed it back over, and the next fallback deleted every ranked item.
+    /// A second fit stage also overwrote the first stage's omitted counts.
+    #[test]
+    fn tight_cap_keeps_the_top_pivot_over_supporting_context_and_counts_all_omissions() {
+        let render = super::WorkflowRenderMode::Json;
+        let wire = super::WorkflowWireFormat::Standard;
+        let mut value = oversized_workflow_value();
+        if let Some(object) = value.as_object_mut() {
+            object.remove("structured_payload");
+            object.remove("workflow_record");
+            object.remove("event_episodes");
+        }
+
+        // The smallest useful answer: the top pivot and the omission report.
+        let mut top_only = value.clone();
+        if let Some(object) = top_only.as_object_mut() {
+            let mut pivot = object["ranked_pivots"][0].clone();
+            pivot.as_object_mut().unwrap().remove("relevance_breakdown");
+            object.insert("ranked_pivots".into(), json!([pivot]));
+            object.insert("relevant_context".into(), json!([]));
+            object.insert("stable_handles".into(), json!(["file_id:src/module_0.py"]));
+            object.insert(
+                "verification_commands".into(),
+                json!(["pytest tests/test_0.py"]),
+            );
+            object.remove("render_choice");
+            object.insert(
+                "omitted_items".into(),
+                json!({"ranked_pivots": 5, "relevant_context": 6,
+                       "reason": "response budget; expand the context_handle for the rest"}),
+            );
+            object.insert("truncated".into(), json!(true));
+        }
+        let cap = super::rendered_workflow_text_tokens(&top_only, render, wire) + 20;
+
+        super::fit_rendered_workflow_projection(&mut value, 600, render, wire);
+        super::fit_rendered_workflow_projection(&mut value, cap, render, wire);
+
+        assert!(super::rendered_workflow_text_tokens(&value, render, wire) <= cap);
+        let pivots = value["ranked_pivots"]
+            .as_array()
+            .unwrap_or_else(|| panic!("top pivot must survive a {cap}-token cap: {value}"));
+        assert_eq!(pivots.len(), 1, "{value}");
+        assert_eq!(pivots[0]["symbol"], "sym_0");
+        assert_eq!(value["omitted_items"]["ranked_pivots"], 5, "{value}");
+        assert_eq!(value["omitted_items"]["relevant_context"], 6, "{value}");
+    }
+
+    /// Eagle re-run: `lattice context --json` (subsystem mode, 260-token cap)
+    /// failed with "cannot fit the requested 260-token budget" on every call.
+    /// Subsystem answers carry `key_symbols` / `key_files` / `tests`, which no
+    /// fit stage shortened, so even the tiny shape stayed near 380 tokens.
+    #[test]
+    fn subsystem_answer_fits_a_tight_cap_keeping_its_top_key_symbol() {
+        let render = super::WorkflowRenderMode::Json;
+        let wire = super::WorkflowWireFormat::Standard;
+        let symbol = |i: usize| {
+            json!({
+                "confidence_band": "high",
+                "file": format!("server/src/pkg/module_{i}.py"),
+                "line": 10 + i,
+                "role": "file_reference",
+                "summary": "file-local function anchor in module",
+                "symbol": format!("sym_{i}"),
+                "symbol_handle": format!(
+                    "symbol_id:{{\"byte_offset\":{i},\"file\":\"server/src/pkg/module_{i}.py\",\"name\":\"sym_{i}\"}}"
+                )
+            })
+        };
+        let file = |i: usize| {
+            json!({"confidence_band": "low", "file": format!("server/src/pkg/module_{i}.py"),
+                   "summary": "source module for pkg", "why": "shares 2 path token(s) with the query"})
+        };
+        let test = |i: usize| {
+            json!({"confidence": 27.0, "confidence_band": "high", "evidence": ["graph", "direct_symbol"],
+                   "file": format!("server/tests/test_{i}.py"),
+                   "reasons": ["directly depends on 2 likely source file(s)"]})
+        };
+        let mut value = json!({
+            "agent_retrieval_contract": {"next_action": "Expand `symbol_id:sym_0`"},
+            "context_handle": "ctx-test",
+            "context_origin": "summarize_subsystem",
+            "overview": "Start with `sym_0`.",
+            "key_symbols": (0..4).map(symbol).collect::<Vec<_>>(),
+            "key_files": (0..4).map(file).collect::<Vec<_>>(),
+            "tests": (0..4).map(test).collect::<Vec<_>>(),
+            "suggested_expand": {"focus": "symbol_id:sym_0", "reason": "Expand the lead symbol."}
+        });
+        let mut top_only = value.clone();
+        if let Some(object) = top_only.as_object_mut() {
+            object.insert("key_symbols".into(), json!([symbol(0)]));
+            object.remove("key_files");
+            object.remove("tests");
+            object.insert(
+                "omitted_items".into(),
+                json!({"key_symbols": 3, "key_files": 4, "tests": 4,
+                       "reason": "response budget; expand the context_handle for the rest"}),
+            );
+            object.insert("truncated".into(), json!(true));
+        }
+        let cap = super::rendered_workflow_text_tokens(&top_only, render, wire) + 20;
+
+        super::fit_rendered_workflow_projection(&mut value, cap, render, wire);
+
+        assert!(
+            super::rendered_workflow_text_tokens(&value, render, wire) <= cap,
+            "must fit {cap}: {value}"
+        );
+        let symbols = value["key_symbols"]
+            .as_array()
+            .unwrap_or_else(|| panic!("top key symbol must survive: {value}"));
+        assert_eq!(symbols[0]["symbol"], "sym_0", "{value}");
+        assert_eq!(value["omitted_items"]["key_symbols"], 3, "{value}");
     }
 
     #[test]
