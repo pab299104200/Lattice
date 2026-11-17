@@ -12000,6 +12000,15 @@ fn shrink_workflow_value(value: &mut Value, target: usize) -> bool {
     if object_tokens(object) <= target {
         return true;
     }
+    // Risk notes and the generated overview are commentary on the ranked
+    // items; they give way before any item does. A risk keeps its message,
+    // which names the file.
+    strip_array_object_field(object, "risks", "identity");
+    truncate_array_field(object, "risks", 3);
+    truncate_string_field(object, "overview", 400);
+    if object_tokens(object) <= target {
+        return true;
+    }
     shorten_array_object_string_field(object, "ranked_pivots", "inclusion_reason", 120);
     shorten_array_object_string_field(object, "relevant_context", "inclusion_reason", 120);
     shorten_array_object_string_field(object, "relevant_context", "summary", 120);
@@ -14997,6 +15006,58 @@ mod tests {
             super::select_workflow_budget("prepare_change", &value, &metadata, &tiny, profile),
             super::WorkflowBudget::Tiny
         ));
+    }
+
+    /// Eagle re-run: a full-budget prepare_change answer spent 768 tokens on
+    /// `risks` (one per file, each with a full identity object) and 493 on a
+    /// generated `overview`, then cut 7 of 10 ranked pivots to fit. Risk notes
+    /// and the overview are commentary on the ranked items; they shrink first.
+    #[test]
+    fn over_cap_answer_shrinks_risks_and_overview_before_ranked_items() {
+        let mut value = oversized_workflow_value();
+        let risk = |i: usize| {
+            json!({
+                "identity": {"kind": "File", "value": {
+                    "content_hash": "unknown",
+                    "repo_relative_path": format!("src/module_{i}.py"),
+                    "workspace_id": "/Users/someone/dev/a-long-workspace-path"
+                }},
+                "message": format!("src/module_{i}.py has 4 dependents and recent churn"),
+                "mitigation": "Review dependents and run the targeted tests before editing.",
+                "severity": "warning"
+            })
+        };
+        if let Some(object) = value.as_object_mut() {
+            object.insert("risks".into(), json!((0..12).map(risk).collect::<Vec<_>>()));
+            object.insert("overview".into(), json!("o".repeat(2000)));
+            for key in ["structured_payload", "workflow_record", "event_episodes"] {
+                object.remove(key);
+            }
+        }
+        let mut lean = value.clone();
+        if let Some(object) = lean.as_object_mut() {
+            object.insert("risks".into(), json!((0..3).map(risk).collect::<Vec<_>>()));
+            object.insert("overview".into(), json!("o".repeat(400)));
+            super::strip_array_object_field(object, "ranked_pivots", "relevance_breakdown");
+            super::strip_array_object_field(object, "risks", "identity");
+        }
+        let cap = super::approx_value_tokens(&lean) + 60;
+        assert!(
+            super::approx_value_tokens(&value) > cap,
+            "fixture must be over the cap"
+        );
+
+        assert!(super::shrink_workflow_value(&mut value, cap), "{value}");
+
+        assert_eq!(
+            value["ranked_pivots"].as_array().map(Vec::len),
+            Some(6),
+            "every ranked pivot fits once risks and overview shrink: {value}"
+        );
+        assert_eq!(value["relevant_context"].as_array().map(Vec::len), Some(6));
+        assert!(value["risks"]
+            .as_array()
+            .is_some_and(|risks| !risks.is_empty()));
     }
 
     #[test]
