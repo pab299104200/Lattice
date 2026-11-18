@@ -18,6 +18,9 @@ pub enum ExactKind {
     Name,
     /// Code that contains the request's text verbatim.
     Text,
+    /// A handler for a route path the request names (`GET /me/sessions`),
+    /// declared as a router prefix plus a path, or code using the full path.
+    Route,
 }
 
 /// One exact hit, located as grep would report it.
@@ -333,6 +336,133 @@ fn defines_name(line: &str, name: &str) -> bool {
     })
 }
 
+/// Route paths the request names: words such as `/me/sessions` or
+/// `/api/v1/users/{id}`. A path needs a letter and at least four characters,
+/// so `/`, `1/2` and `and/or` are not routes.
+fn requested_routes(query: &str) -> Vec<String> {
+    let mut routes: Vec<String> = Vec::new();
+    for word in query.split_whitespace() {
+        let word = word.trim_matches(|c: char| "`'\"(),;:!".contains(c));
+        let word = word.split('?').next().unwrap_or("").trim_end_matches('.');
+        let word = word.trim_end_matches('/');
+        let segments: Vec<&str> = word.split('/').skip(1).collect();
+        let path_shaped = word.starts_with('/')
+            && word.len() >= 4
+            && !segments.is_empty()
+            && segments.iter().all(|segment| {
+                !segment.is_empty()
+                    && segment
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || "_-{}:.<>".contains(c))
+            })
+            && word.chars().any(char::is_alphabetic);
+        if path_shaped && !routes.iter().any(|existing| existing == word) {
+            routes.push(word.to_string());
+        }
+    }
+    routes
+}
+
+/// The 1-based line of the first quoted occurrence of `text` (`"text"`,
+/// `'text'` or `` `text` ``).
+fn quoted_line(source: &str, text: &str) -> Option<usize> {
+    ['"', '\'', '`'].iter().find_map(|quote| {
+        let pattern = format!("{quote}{text}{quote}");
+        source
+            .find(pattern.as_str())
+            .map(|offset| 1 + source[..offset].matches('\n').count())
+    })
+}
+
+/// Whether `source` holds a quoted string that ends with `prefix`, such as
+/// `prefix="/api/v1/me"` for the prefix `/me`.
+fn has_quoted_suffix(source: &str, prefix: &str) -> bool {
+    ['"', '\'', '`'].iter().any(|quote| {
+        let pattern = format!("{prefix}{quote}");
+        source.match_indices(pattern.as_str()).any(|(at, _)| {
+            // The prefix starts a path segment, inside a quoted string.
+            source[..at]
+                .chars()
+                .rev()
+                .take_while(|c| *c != '\n')
+                .any(|c| c == *quote)
+        })
+    })
+}
+
+/// Handlers and users of the requested routes, outside tests. A handler is a
+/// quoted path tail (`"/sessions"`) in a file that also declares the quoted
+/// head (`"/api/v1/me"`): how routers split a route between a prefix and a
+/// path. A user is code containing the full path. Handlers come first. More
+/// than `MAX_TEXT_FILES` files is no specific answer.
+fn route_hits(
+    routes: &[String],
+    nodes: &[&GraphNode],
+    files: &std::collections::BTreeSet<&str>,
+    read: &impl Fn(&str) -> Option<String>,
+) -> Vec<ExactHit> {
+    // The symbol at a line: the smallest one containing it, or a decorated
+    // definition that starts just below it.
+    let symbol_at = |file: &str, line: usize| {
+        nodes
+            .iter()
+            .filter(|n| n.file == file && n.line <= line && line <= n.end_line.max(n.line))
+            .min_by_key(|n| n.body.len())
+            .or_else(|| {
+                nodes
+                    .iter()
+                    .filter(|n| n.file == file && n.line > line && n.line <= line + 3)
+                    .min_by_key(|n| n.line)
+            })
+            .copied()
+    };
+    let hit = |file: &str, line: usize, route: &str| {
+        let node = symbol_at(file, line);
+        ExactHit {
+            file: file.to_string(),
+            line,
+            symbol: node.map(|n| n.name.clone()),
+            symbol_kind: node.map_or_else(String::new, |n| n.kind.short_code().to_string()),
+            kind: ExactKind::Route,
+            matched: route.to_string(),
+        }
+    };
+    let mut handlers = Vec::new();
+    let mut users = Vec::new();
+    for file in files.iter().copied().filter(|file| !is_test_file(file)) {
+        let Some(source) = read(file) else {
+            continue;
+        };
+        for route in routes {
+            let segments: Vec<&str> = route.split('/').skip(1).collect();
+            let handler_line = (1..segments.len()).find_map(|split| {
+                let head = format!("/{}", segments[..split].join("/"));
+                let tail = format!("/{}", segments[split..].join("/"));
+                has_quoted_suffix(&source, &head)
+                    .then(|| quoted_line(&source, &tail))
+                    .flatten()
+            });
+            if let Some(line) = handler_line {
+                handlers.push(hit(file, line, route));
+                break;
+            }
+            if let Some(offset) = source.find(route.as_str()) {
+                let line = 1 + source[..offset].matches('\n').count();
+                users.push(hit(file, line, route));
+                break;
+            }
+        }
+    }
+    if handlers.len() > MAX_TEXT_FILES {
+        return Vec::new();
+    }
+    if handlers.len() + users.len() > MAX_TEXT_FILES {
+        users.clear();
+    }
+    handlers.extend(users);
+    handlers
+}
+
 /// [`exact_matches`], then the indexed files' source as `read` returns it,
 /// for what no symbol body holds: definitions inside anonymous callbacks,
 /// module-level code, module docstrings. The source is read only when the
@@ -349,7 +479,8 @@ pub fn exact_matches_in_sources(
     read: impl Fn(&str) -> Option<String>,
 ) -> Vec<ExactHit> {
     let mut hits = exact_matches(graph, query);
-    if hits.iter().any(|hit| !is_test_file(&hit.file)) {
+    let routes = requested_routes(query);
+    if hits.iter().any(|hit| !is_test_file(&hit.file)) && routes.is_empty() {
         return hits;
     }
     let nodes: Vec<&GraphNode> = graph
@@ -365,6 +496,25 @@ pub fn exact_matches_in_sources(
         .collect();
     if files.len() > MAX_SOURCE_SCAN_FILES {
         return hits;
+    }
+    if !routes.is_empty() {
+        let found = route_hits(&routes, &nodes, &files, &read);
+        if !found.is_empty() {
+            // The route leads; exact names the request also gives follow.
+            let seen: HashSet<(String, usize)> = found
+                .iter()
+                .map(|hit| (hit.file.clone(), hit.line))
+                .collect();
+            hits.retain(|hit| !seen.contains(&(hit.file.clone(), hit.line)));
+            sort_hits(&mut hits);
+            let mut out = found;
+            out.extend(hits);
+            out.truncate(MAX_HITS);
+            return out;
+        }
+        if hits.iter().any(|hit| !is_test_file(&hit.file)) {
+            return hits;
+        }
     }
     let names = requested_names(query);
     let mut texts: Vec<String> = requested_text(query).into_iter().collect();

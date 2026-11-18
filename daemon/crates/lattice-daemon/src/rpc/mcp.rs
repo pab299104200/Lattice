@@ -4022,7 +4022,7 @@ impl McpHandler {
                     TEXT_RANKED_PIVOT_FILES + TEXT_RANKED_CONTEXT_FILES,
                 );
                 add_text_ranked_code(&mut capsule_for_bundle, &text_hits);
-                let compact_bundle = prepare_change(
+                let mut compact_bundle = prepare_change(
                     engine.graph(),
                     &capsule_for_bundle,
                     &entry_files_for_bundle,
@@ -4031,6 +4031,12 @@ impl McpHandler {
                     BundleMode::Compact,
                     Some(&health),
                 );
+                // The mode is chosen on the code the answer will deliver: Markdown
+                // leaves the code lists below, so a compact answer whose strong files
+                // were docs is not strong.
+                if !docs_targeted {
+                    remove_markdown_from_bundle(&mut compact_bundle);
+                }
                 let (delivery_mode, mode_reason) =
                     select_task_bundle_mode(requested_mode, &compact_bundle);
                 let mut bundle = if matches!(delivery_mode, BundleMode::Full) {
@@ -4073,20 +4079,17 @@ impl McpHandler {
                     answer_confidence(&bundle, &name_ranked, &text_hits, &exact, &query_for_docs);
                 // Not sure: run the search the agent would run next, here,
                 // and return it with what was searched.
-                let search_fallback =
-                    matches!(confidence["level"].as_str(), Some("weak") | Some("none")).then(
-                        || {
-                            let found = lattice_core::intelligence::grep_fallback(
-                                &exact_files_for_search,
-                                &query_for_docs,
-                                workspace_source_reader(&exact_root),
-                            );
-                            if let Some(object) = confidence.as_object_mut() {
-                                object.insert("fallback".into(), json!(found.command));
-                            }
-                            search_fallback_value(&found)
-                        },
+                let search_fallback = search_fallback_needed(&confidence).then(|| {
+                    let found = lattice_core::intelligence::grep_fallback(
+                        &exact_files_for_search,
+                        &query_for_docs,
+                        workspace_source_reader(&exact_root),
                     );
+                    if let Some(object) = confidence.as_object_mut() {
+                        object.insert("fallback".into(), json!(found.command));
+                    }
+                    search_fallback_value(&found)
+                });
                 // Scored inside the job: the index borrows the graph snapshot
                 // this closure owns, and only the rendered section escapes.
                 let health_presentation =
@@ -7010,6 +7013,7 @@ impl McpHandler {
                     "match_reason": match hit.kind {
                         lattice_core::intelligence::ExactKind::Name => "exact_name",
                         lattice_core::intelligence::ExactKind::Text => "exact_text",
+                        lattice_core::intelligence::ExactKind::Route => "exact_route",
                     },
                 })
             })
@@ -10867,6 +10871,10 @@ fn select_failure_diagnosis_mode(
     }
 }
 
+/// A compact answer naming fewer code files than this widens to full: the
+/// implementing file is often just past the compact cut.
+const MIN_COMPACT_CODE_FILES: usize = 5;
+
 fn task_bundle_widen_reason(bundle: &TaskBundle) -> Option<&'static str> {
     let high_primary = bundle
         .primary_files
@@ -10886,6 +10894,8 @@ fn task_bundle_widen_reason(bundle: &TaskBundle) -> Option<&'static str> {
     } else if bundle.tests.is_empty() && bundle.primary_files.len() <= 1 && bundle.symbols.len() < 2
     {
         Some("supporting symbols and tests were still sparse")
+    } else if bundle.primary_files.len() + bundle.secondary_files.len() < MIN_COMPACT_CODE_FILES {
+        Some("fewer than 5 code files were found")
     } else {
         None
     }
@@ -12424,6 +12434,10 @@ fn pin_exact_hits(
         let evidence = match hit.kind {
             ExactKind::Name => format!("exact name match `{}`", hit.matched),
             ExactKind::Text => format!("contains the exact text at line {}", hit.line),
+            ExactKind::Route => format!(
+                "handles or calls route `{}` at line {}",
+                hit.matched, hit.line
+            ),
         };
         let existing = bundle.symbols.iter().position(|symbol| {
             symbol.file == hit.file && Some(symbol.symbol.as_str()) == hit.symbol.as_deref()
@@ -12535,11 +12549,22 @@ fn pin_exact_hits_in_capsule(
             reason: match hit.kind {
                 ExactKind::Name => format!("exact name match `{}`", hit.matched),
                 ExactKind::Text => format!("contains the exact text at line {}", hit.line),
+                ExactKind::Route => format!(
+                    "handles or calls route `{}` at line {}",
+                    hit.matched, hit.line
+                ),
             },
         });
     }
     pinned.append(&mut capsule.pivots);
     capsule.pivots = pinned;
+}
+
+/// Whether to run the search an agent would run next. Only an exact answer
+/// is sure: on Eagle, 6 of 29 answers whose top file both rankings agreed on
+/// still missed the file.
+fn search_fallback_needed(confidence: &Value) -> bool {
+    confidence["level"].as_str() != Some("exact")
 }
 
 /// The search that ran for an unsure answer, as returned to the agent.
@@ -12684,6 +12709,9 @@ fn answer_confidence(
                 hit.matched, hit.file, hit.line
             ),
             ExactKind::Text => format!("exact text found at {}:{}", hit.file, hit.line),
+            ExactKind::Route => {
+                format!("route `{}` found at {}:{}", hit.matched, hit.file, hit.line)
+            }
         };
         return json!({"level": "exact", "reason": reason});
     }
@@ -15921,6 +15949,78 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .starts_with("rg -n -i"));
+    }
+
+    /// Eagle: 6 of 29 "strong" answers missed the file (cases 4, h12, h13,
+    /// h20, h24 and 6-long) and ran no search; the search would have put it
+    /// in the top 5 for four of them. Only an exact answer skips the search.
+    #[test]
+    fn every_answer_short_of_exact_runs_the_search() {
+        for (level, runs) in [
+            ("exact", false),
+            ("strong", true),
+            ("weak", true),
+            ("none", true),
+        ] {
+            assert_eq!(
+                super::search_fallback_needed(&json!({"level": level})),
+                runs,
+                "{level}"
+            );
+        }
+    }
+
+    /// Eagle case 5 ("allow unknown users through when the identity store is
+    /// down"): the compact answer's only high-confidence files were Markdown,
+    /// so it stayed compact and, once Markdown left the code lists, delivered
+    /// one test file. Full mode had the implementing file second.
+    #[test]
+    fn a_compact_answer_with_few_code_files_widens() {
+        let file = |name: &str| FileRecommendation {
+            file: name.to_string(),
+            score: 1.0,
+            confidence_band: "high".to_string(),
+            evidence: Vec::new(),
+            reasons: Vec::new(),
+        };
+        let symbol = |name: &str, file: &str| lattice_core::intelligence::SymbolRecommendation {
+            symbol: name.to_string(),
+            symbol_handle: None,
+            kind: "fn".to_string(),
+            file: file.to_string(),
+            line: 1,
+            role: "pivot".to_string(),
+            score: 1.0,
+            confidence_band: "high".to_string(),
+            evidence: Vec::new(),
+        };
+        let bundle = |files: &[&str]| TaskBundle {
+            query: String::new(),
+            intent: QueryIntent::FixBug,
+            overview: String::new(),
+            suggested_expand: None,
+            primary_files: files.iter().map(|f| file(f)).collect(),
+            secondary_files: Vec::new(),
+            symbols: files.iter().map(|f| symbol("f", f)).collect(),
+            tests: vec![lattice_core::intelligence::TestRecommendation {
+                file: "tests/test_a.py".to_string(),
+                confidence: 1.0,
+                confidence_band: "high".to_string(),
+                evidence: Vec::new(),
+                reasons: Vec::new(),
+            }],
+            test_gaps: Vec::new(),
+            matched_rules: Vec::new(),
+            memories: Vec::new(),
+            memory_highlights: Vec::new(),
+            risks: Vec::new(),
+            rationale: Vec::new(),
+            stats: None,
+        };
+        let few = bundle(&["a.py", "b.py"]);
+        assert!(super::task_bundle_widen_reason(&few).is_some());
+        let enough = bundle(&["a.py", "b.py", "c.py", "d.py", "e.py"]);
+        assert_eq!(super::task_bundle_widen_reason(&enough), None);
     }
 
     /// A weak answer to a long agent prompt (Eagle h7) rendered 2,175 bytes,

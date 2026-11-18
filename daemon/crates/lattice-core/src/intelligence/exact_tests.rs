@@ -189,3 +189,76 @@ fn definitions_and_names_outside_any_symbol_are_found_in_the_source() {
         "{hits:?}"
     );
 }
+
+/// Eagle h22: "add a user name parameter to GET /me/sessions ...". The route
+/// is defined as `@router.get("/sessions")` on a router with prefix
+/// `/api/v1/me`, so the full path appears in no decorator. The handler line is
+/// the answer; a client that calls the full path comes after it, and a router
+/// with a different prefix that also has `/sessions` is not a match.
+#[test]
+fn a_route_path_resolves_to_the_handler_under_its_router_prefix() {
+    let handler = "router = APIRouter(prefix=\"/api/v1/me\")\n\n@router.get(\"/record\")\ndef my_record():\n    return {}\n\n@router.get(\"/sessions\")\ndef my_sessions():\n    return []\n";
+    let other = "router = APIRouter(prefix=\"/api/v1/operations\")\n\n@router.get(\"/sessions\")\ndef all_sessions():\n    return []\n";
+    let client = "export const api = {\n  getMySessions: () => request(`/me/sessions`),\n};\n";
+    let test = "def test_me():\n    client.get(\"/api/v1/me/sessions\")\n";
+    let mut builder = GraphBuilder::new();
+    builder.add_file(parse_file("server/api/auth_session.py", handler).unwrap());
+    builder.add_file(parse_file("server/api/operations.py", other).unwrap());
+    builder.add_file(parse_file("web/api.ts", client).unwrap());
+    builder.add_file(parse_file("server/tests/test_me.py", test).unwrap());
+    let graph = builder.build();
+    let sources = |file: &str| match file {
+        "server/api/auth_session.py" => Some(handler.to_string()),
+        "server/api/operations.py" => Some(other.to_string()),
+        "web/api.ts" => Some(client.to_string()),
+        "server/tests/test_me.py" => Some(test.to_string()),
+        _ => None,
+    };
+    let indexed: Vec<String> = [
+        "server/api/auth_session.py",
+        "server/api/operations.py",
+        "web/api.ts",
+        "server/tests/test_me.py",
+    ]
+    .iter()
+    .map(|file| file.to_string())
+    .collect();
+    let query = "add a user name parameter to GET /me/sessions so helpdesk can see other sessions";
+    let hits = super::exact::exact_matches_in_sources(&graph, query, &indexed, sources);
+    let first = hits.first().expect("a route hit");
+    assert_eq!(
+        (first.file.as_str(), first.line, first.kind),
+        ("server/api/auth_session.py", 7, ExactKind::Route),
+        "{hits:?}"
+    );
+    assert_eq!(first.symbol.as_deref(), Some("my_sessions"), "{hits:?}");
+    assert!(
+        hits.iter().any(|hit| hit.file == "web/api.ts"),
+        "the client calling the full path is a hit: {hits:?}"
+    );
+    assert!(
+        hits.iter()
+            .all(|hit| hit.file != "server/api/operations.py"),
+        "another router's /sessions is not this route: {hits:?}"
+    );
+    assert!(
+        hits.iter().all(|hit| !hit.file.contains("/tests/")),
+        "{hits:?}"
+    );
+}
+
+#[test]
+fn a_slash_in_prose_is_not_a_route() {
+    let graph = graph();
+    for query in [
+        "make it work and/or fail closed",
+        "use a 1/2 second timeout",
+        "/",
+    ] {
+        let hits = super::exact::exact_matches_in_sources(&graph, query, &[], |_| None);
+        assert!(
+            hits.iter().all(|hit| hit.kind != ExactKind::Route),
+            "{query}: {hits:?}"
+        );
+    }
+}
