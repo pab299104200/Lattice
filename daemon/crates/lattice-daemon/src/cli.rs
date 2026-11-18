@@ -33,7 +33,10 @@ use lattice_core::metrics::{
     report_exit_code, MetricScope, RegressionReport, ReportInput, SuccessCriteriaThresholds,
 };
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longer than the daemon's bounded wait for a workspace load in progress
+/// (`DEFAULT_BOOTSTRAP_WAIT_SECS`), so a query sent during a reload gets its
+/// answer rather than a client-side timeout.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 const INSTALL_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 const EXPECTED_MCP_TOOL_COUNT: usize = 8;
 
@@ -2607,6 +2610,17 @@ mod tests {
         let outcome = parse(&["--kind", "outcome", "--status", "failure", "Build failed"]).unwrap();
         assert_eq!(outcome.arguments["status"], "failure");
         assert_eq!(outcome.arguments["summary"], "Build failed");
+    }
+
+    /// A tool call arriving while the daemon reloads a workspace waits up to
+    /// the bootstrap wait; the CLI must not give up first and report a
+    /// timeout for an answer that was seconds away.
+    #[test]
+    fn default_cli_timeout_outlasts_the_daemon_load_wait() {
+        assert!(
+            super::DEFAULT_TIMEOUT
+                > std::time::Duration::from_secs(crate::socket_server::DEFAULT_BOOTSTRAP_WAIT_SECS)
+        );
     }
 
     use super::*;

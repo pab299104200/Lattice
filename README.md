@@ -404,6 +404,7 @@ Every workspace with a connected agent gets a shard, so there is no count to tun
 | `LATTICE_MAX_LOADED_SHARDS` | Unset: no ceiling. Overrides `max_loaded_shards` in the daemon settings file for one daemon start only. Invalid values stop the daemon |
 | `LATTICE_CONNECTED_IDLE_SECS` | `600`; how long a connected workspace must be silent before it may be unloaded to make room |
 | `LATTICE_WORKSPACE_IDLE_TTL_SECS` | `1800`; grace period before a workspace with no connection is unloaded |
+| `LATTICE_BOOTSTRAP_WAIT_SECS` | `10`; how long a tool call waits for a workspace load in progress (for example a reload after an idle unload) before answering "not ready". Status never waits |
 | `LATTICE_MAX_CONCURRENT_INDEX_JOBS` | `1`; shared indexing capacity |
 | `LATTICE_MATERIALIZATION_BUDGET_BYTES` | `2147483648`; logical materialization admission |
 | `LATTICE_USER_CACHE_BUDGET_BYTES` | `8589934592`; accounting across proven repository homes |

@@ -22,7 +22,9 @@ number of workspaces with a connected agent. Real memory is the limit, not a cou
    It never unloads a shard that is loading, indexing or answering a request.
 5. **An unloaded shard reloads on its next request.** An agent whose shard was unloaded while it
    sat idle keeps its connection. Its next request loads the index back from disk, which takes
-   seconds, and gets a partial answer while that happens.
+   seconds. A tool call that arrives during the load waits for it, up to 10 seconds
+   (`LATTICE_BOOTSTRAP_WAIT_SECS`), and is then answered normally; only past that bound does it
+   get the "not ready" placeholder. Status answers at once, so a client can always see the load.
 6. **Deferral is the last resort, and it is reported.** Only when nothing can be unloaded is a
    workspace deferred. Its agent keeps its connection and the daemon retries on each request.
    `lattice status`, `lattice doctor` and the hook notice all say why, with the numbers and what
@@ -47,6 +49,7 @@ that names its source.
 | `max_loaded_shards` | `LATTICE_MAX_LOADED_SHARDS` | none | Optional hard ceiling on loaded shards (1 to 64). Leave it unset: a ceiling can defer a connected workspace. If it does, that is reported |
 | — | `LATTICE_CONNECTED_IDLE_SECS` | `600` | How long a connected shard must be silent before it may be unloaded to make room |
 | — | `LATTICE_WORKSPACE_IDLE_TTL_SECS` | `1800` | Grace period, in seconds, before a shard with no connection is unloaded |
+| — | `LATTICE_BOOTSTRAP_WAIT_SECS` | `10` | How long a graph-reading tool call waits for a load in progress before returning the "not ready" placeholder; status, initialize and tools/list never wait |
 
 `LATTICE_VIEW_RESERVATION_BYTES` used to default to 256 MiB for each workspace against a 2 GiB
 logical budget. That refused the ninth workspace whatever memory said: a fixed count in disguise.

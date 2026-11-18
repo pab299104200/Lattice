@@ -50,6 +50,11 @@ struct ShardEntry {
     bootstrap: StdMutex<Option<JoinHandle<()>>>,
     bootstrap_error: StdMutex<Option<String>>,
     bootstrapping: AtomicBool,
+    /// Flips to true when the bootstrap task ends, published or failed, so a
+    /// request can wait for a load in progress instead of polling.
+    load_finished: tokio::sync::watch::Sender<bool>,
+    /// Bound on that wait, in milliseconds (`GlobalDaemon::bootstrap_wait`).
+    bootstrap_wait_ms: AtomicU64,
     index_work: Arc<crate::index_work::IndexWorkCoordinator>,
     active_connections: AtomicUsize,
     last_used_epoch_secs: AtomicU64,
@@ -80,6 +85,8 @@ impl ShardEntry {
             bootstrap: StdMutex::new(None),
             bootstrap_error: StdMutex::new(None),
             bootstrapping: AtomicBool::new(true),
+            load_finished: tokio::sync::watch::channel(false).0,
+            bootstrap_wait_ms: AtomicU64::new(DEFAULT_BOOTSTRAP_WAIT_SECS * 1000),
             index_work,
             active_connections: AtomicUsize::new(0),
             last_used_epoch_secs: AtomicU64::new(now_epoch_secs()),
@@ -137,6 +144,7 @@ impl ShardEntry {
                 }
             }
             entry.bootstrapping.store(false, Ordering::Release);
+            entry.load_finished.send_replace(true);
         });
         let mut bootstrap = lock_owned(&self.bootstrap);
         *bootstrap = Some(task);
@@ -290,6 +298,23 @@ impl RequestHandler for ShardEntry {
         {
             return handler.handle(method, params).await;
         }
+        // A graph-reading tool call that arrives while the workspace is
+        // loading (typically a reload after an idle unload, a few seconds)
+        // waits for it, bounded, instead of returning an empty "not ready".
+        if self.bootstrap_error().is_none()
+            && self.is_bootstrapping()
+            && waits_for_workspace_load(method, &params)
+        {
+            let mut finished = self.load_finished.subscribe();
+            let wait = Duration::from_millis(self.bootstrap_wait_ms.load(Ordering::Acquire));
+            let _ = tokio::time::timeout(wait, finished.wait_for(|done| *done)).await;
+            if let Some(handler) = self
+                .published_handler()
+                .map_err(|error| (-32603, error.to_string()))?
+            {
+                return handler.handle(method, params).await;
+            }
+        }
         cold_start_response(
             method,
             &params,
@@ -299,6 +324,17 @@ impl RequestHandler for ShardEntry {
             None,
         )
     }
+}
+
+/// Tool calls that need the workspace graph. Status, initialize and
+/// tools/list are answered at once during a load; they are how a client
+/// observes it.
+fn waits_for_workspace_load(method: &str, params: &Value) -> bool {
+    method == "tools/call"
+        && params
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| name != "status" && is_public_agent_tool(name))
 }
 
 /// An index status request, by either route the CLI, doctor and MCP use.
@@ -1408,6 +1444,10 @@ const DEFAULT_CONNECTED_IDLE_SECS: u64 = 600;
 /// reload. One minute is long past a single tool call yet short enough that a
 /// genuinely abandoned workspace still frees its memory promptly.
 const MIN_SHARD_RESIDENCY_SECS: u64 = 60;
+/// A reload after an idle unload takes a few seconds on a typical repository;
+/// a tool call arriving then waits for it rather than returning an empty
+/// answer. Status, initialize and tools/list never wait.
+pub(crate) const DEFAULT_BOOTSTRAP_WAIT_SECS: u64 = 10;
 
 pub(crate) struct GlobalDaemon {
     shards: Mutex<HashMap<String, Arc<ShardEntry>>>,
@@ -1432,6 +1472,9 @@ pub(crate) struct GlobalDaemon {
     max_loaded_shards: Option<usize>,
     prewarm_view_shards: bool,
     idle_ttl: Duration,
+    /// How long a graph-reading tool call waits for a workspace load already
+    /// in progress before answering with the bounded "not ready" placeholder.
+    bootstrap_wait: Duration,
     has_loaded_runtime: AtomicBool,
     exit_when_idle: bool,
     index_work: Arc<crate::index_work::IndexWorkCoordinator>,
@@ -1489,6 +1532,10 @@ impl GlobalDaemon {
             idle_ttl: env_duration_secs(
                 "LATTICE_WORKSPACE_IDLE_TTL_SECS",
                 Duration::from_secs(1800),
+            ),
+            bootstrap_wait: env_duration_secs(
+                "LATTICE_BOOTSTRAP_WAIT_SECS",
+                Duration::from_secs(DEFAULT_BOOTSTRAP_WAIT_SECS),
             ),
             has_loaded_runtime: AtomicBool::new(false),
             exit_when_idle: env_bool("LATTICE_DAEMON_EXIT_WHEN_IDLE", false),
@@ -1923,6 +1970,9 @@ impl GlobalDaemon {
                 Arc::clone(&self.index_work),
                 reservation,
             ));
+            entry
+                .bootstrap_wait_ms
+                .store(self.bootstrap_wait.as_millis() as u64, Ordering::Release);
             if retain {
                 entry.retain();
             }
@@ -4645,6 +4695,109 @@ mod tests {
             merged["diagnostics"]["matches"][0]["memory_id"].as_str(),
             Some("portal-memory")
         );
+    }
+
+    fn bootstrap_test_root(prefix: &str) -> PathBuf {
+        let root = unique_test_root(prefix);
+        std::fs::create_dir_all(&root).expect("create bootstrap workspace");
+        root.canonicalize().unwrap_or(root)
+    }
+
+    fn prepare_change_call() -> Value {
+        serde_json::json!({
+            "name": "prepare_change",
+            "arguments": {"task": "add retry handling", "render": "json"}
+        })
+    }
+
+    /// Eagle evaluation: after an idle unload, the next tool call reloaded the
+    /// workspace (about 4 s) and every call in that window returned
+    /// `runtime_bootstrap_pending` with no operation performed, so an agent
+    /// returning after a pause got an empty answer. A graph-reading tool call
+    /// now waits, bounded, for a load already in progress.
+    #[tokio::test]
+    async fn a_tool_call_during_a_load_waits_for_the_runtime_instead_of_answering_not_ready() {
+        let root = bootstrap_test_root("bootstrap-wait");
+        let daemon = Arc::new(GlobalDaemon::new_with_config(2, false));
+        // Hold the only index-work permit so the load cannot finish yet.
+        let gate = daemon
+            .index_work
+            .acquire("bootstrap-wait-gate", "test")
+            .await
+            .expect("test index permit");
+        let lease = daemon.handler_for(&request_for(&root)).await.unwrap();
+        let call = {
+            let handler = Arc::clone(&lease.handler);
+            tokio::spawn(async move { handler.handle("tools/call", prepare_change_call()).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(gate);
+
+        let result = tokio::time::timeout(Duration::from_secs(15), call)
+            .await
+            .expect("the waiting call completes")
+            .expect("task")
+            .expect("tool call");
+        let payload = extract_tool_json(result).expect("tool payload");
+        assert_ne!(
+            payload["partial_reason"].as_str(),
+            Some("runtime_bootstrap_pending"),
+            "the call must reach the loaded runtime: {payload}"
+        );
+        drop(lease);
+        shutdown_all_shards(&daemon).await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn the_load_wait_is_bounded_and_status_never_waits() {
+        let root = bootstrap_test_root("bootstrap-wait-bounded");
+        let mut daemon = GlobalDaemon::new_with_config(2, false);
+        daemon.bootstrap_wait = Duration::from_millis(200);
+        let daemon = Arc::new(daemon);
+        let gate = daemon
+            .index_work
+            .acquire("bootstrap-wait-bounded-gate", "test")
+            .await
+            .expect("test index permit");
+        let lease = daemon.handler_for(&request_for(&root)).await.unwrap();
+
+        let started = std::time::Instant::now();
+        let status = tokio::time::timeout(
+            Duration::from_millis(150),
+            lease.handler.handle(
+                "tools/call",
+                serde_json::json!({"name": "status", "arguments": {"scope": "index"}}),
+            ),
+        )
+        .await
+        .expect("status never waits for the load")
+        .expect("status");
+        assert!(extract_tool_json(status).is_ok());
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            lease.handler.handle("tools/call", prepare_change_call()),
+        )
+        .await
+        .expect("the wait is bounded")
+        .expect("tool call");
+        let waited = started.elapsed();
+        let payload = extract_tool_json(result).expect("tool payload");
+        assert_eq!(
+            payload["partial_reason"].as_str(),
+            Some("runtime_bootstrap_pending"),
+            "past the bound the honest placeholder is returned: {payload}"
+        );
+        assert!(
+            waited >= Duration::from_millis(200),
+            "it did wait: {waited:?}"
+        );
+
+        drop(gate);
+        drop(lease);
+        shutdown_all_shards(&daemon).await;
+        let _ = std::fs::remove_dir_all(root);
     }
 
     async fn shutdown_all_shards(daemon: &Arc<GlobalDaemon>) {
