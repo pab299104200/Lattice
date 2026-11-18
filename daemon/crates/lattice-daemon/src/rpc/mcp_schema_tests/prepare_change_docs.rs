@@ -572,6 +572,50 @@ async fn the_answer_states_its_confidence_and_a_fallback_when_unsure() {
     assert!(text.contains("- Confidence: exact"), "{text}");
 }
 
+/// Trust: the overview and the test commands describe the final answer.
+/// On Eagle the overview described a file the working set did not lead with,
+/// and the test commands were sorted alphabetically from tests chosen for the
+/// files before fusion and exact pinning.
+#[tokio::test]
+async fn overview_and_verification_describe_the_final_answer() {
+    let fixture = DocsFixture::with_files(
+        "final-answer",
+        &[
+            (
+                "server/policy/evaluator.py",
+                "def evaluate_policy(policy, ctx):\n    return None\n",
+            ),
+            (
+                "server/auth/session.py",
+                "def open_session(user):\n    return user\n",
+            ),
+            (
+                "server/tests/test_policy_evaluator.py",
+                "from server.policy.evaluator import evaluate_policy\n\ndef test_denies():\n    assert evaluate_policy(None, None) is None\n",
+            ),
+            (
+                "server/tests/test_auth_session.py",
+                "from server.auth.session import open_session\n\ndef test_opens():\n    assert open_session('a') == 'a'\n",
+            ),
+        ],
+    );
+    let payload = parse_tool_payload(
+        &fixture
+            .call(json!({"task": "where is evaluate_policy defined", "render": "json"}))
+            .await,
+    );
+    let overview = payload["overview"].as_str().unwrap_or("");
+    assert!(
+        overview.contains("server/policy/evaluator.py:1"),
+        "the overview starts where the answer starts: {overview}"
+    );
+    let first_command = payload["verification_commands"][0].as_str().unwrap_or("");
+    assert!(
+        first_command.contains("test_policy_evaluator.py"),
+        "the first test command covers the top file: {payload}"
+    );
+}
+
 #[tokio::test]
 async fn default_markdown_render_names_the_governing_doc() {
     let fixture = DocsFixture::new("markdown");

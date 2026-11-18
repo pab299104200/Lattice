@@ -4062,6 +4062,7 @@ impl McpHandler {
                     );
                     pin_exact_hits(&mut bundle, &exact);
                     fill_missing_evidence(&mut bundle, &text_hits);
+                    describe_final_answer(&mut bundle, engine.graph(), &project_rules);
                     let confidence = answer_confidence(
                         &bundle,
                         &name_ranked,
@@ -12523,6 +12524,78 @@ fn pin_exact_hits_in_capsule(
     }
     pinned.append(&mut capsule.pivots);
     capsule.pivots = pinned;
+}
+
+/// Re-derive what describes the answer from its final order: the tests (for
+/// the top files, ranked) and the overview (where to start and why). Both
+/// were computed for the files before fusion and exact pinning, so they
+/// could name a file the answer no longer leads with.
+fn describe_final_answer(
+    bundle: &mut lattice_core::intelligence::TaskBundle,
+    graph: &CodeGraph,
+    rules: &[lattice_core::intelligence::ProjectRule],
+) {
+    let top_files: Vec<String> = bundle
+        .symbols
+        .iter()
+        .map(|symbol| symbol.file.clone())
+        .chain(bundle.primary_files.iter().map(|file| file.file.clone()))
+        .fold(Vec::new(), |mut files, file| {
+            if !files.contains(&file) {
+                files.push(file);
+            }
+            files
+        })
+        .into_iter()
+        .take(3)
+        .collect();
+    if top_files.is_empty() {
+        return;
+    }
+    let top_symbols: Vec<String> = bundle
+        .symbols
+        .iter()
+        .take(3)
+        .map(|symbol| symbol.symbol.clone())
+        .collect();
+    let limit = bundle.tests.len().max(3);
+    let selected = lattice_core::intelligence::find_relevant_tests(
+        graph,
+        &top_files,
+        &top_symbols,
+        None,
+        rules,
+        limit,
+    );
+    if !selected.tests.is_empty() {
+        bundle.tests = selected.tests;
+    }
+
+    let start = match bundle.symbols.first() {
+        Some(symbol) => {
+            let why = symbol
+                .evidence
+                .first()
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_default();
+            format!(
+                "Start at `{}:{}` `{}`{why}.",
+                symbol.file, symbol.line, symbol.symbol
+            )
+        }
+        None => format!("Start at `{}`.", top_files[0]),
+    };
+    let also: Vec<String> = top_files
+        .iter()
+        .filter(|file| Some(file.as_str()) != bundle.symbols.first().map(|s| s.file.as_str()))
+        .take(2)
+        .map(|file| format!("`{file}`"))
+        .collect();
+    bundle.overview = if also.is_empty() {
+        start
+    } else {
+        format!("{start} Then {}.", also.join(" and "))
+    };
 }
 
 /// Give every listed symbol a reason. Items the ranking reached without
