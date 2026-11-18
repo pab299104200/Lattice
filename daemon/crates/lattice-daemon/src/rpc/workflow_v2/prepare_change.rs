@@ -31,4 +31,7 @@ pub struct PrepareChangeAnswer {
     pub docs: Vec<Pivot>,
     /// How sure the answer is and why; a grep fallback when it is not.
     pub confidence: serde_json::Value,
+    /// The search Lattice ran because the answer is not sure, and its result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search_fallback: Option<serde_json::Value>,
 }

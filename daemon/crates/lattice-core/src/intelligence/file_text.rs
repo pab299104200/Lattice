@@ -30,7 +30,7 @@ pub struct FileTextHit {
 }
 
 /// English function words and request filler that carry no topic.
-const STOP_WORDS: &[&str] = &[
+pub(crate) const STOP_WORDS: &[&str] = &[
     "a", "about", "after", "again", "all", "also", "always", "am", "an", "and", "any", "are", "as",
     "at", "be", "because", "been", "before", "being", "but", "by", "can", "cant", "could", "did",
     "didn", "do", "does", "doesn", "don", "even", "every", "for", "from", "get", "gets", "had",

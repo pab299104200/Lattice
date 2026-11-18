@@ -2,6 +2,7 @@ pub mod agent;
 pub mod docs;
 pub mod exact;
 pub mod file_text;
+pub mod grep_fallback;
 
 #[cfg(test)]
 mod agent_tests;
@@ -15,6 +16,8 @@ mod docs_tests;
 mod exact_tests;
 #[cfg(test)]
 mod file_text_tests;
+#[cfg(test)]
+mod grep_fallback_tests;
 
 #[cfg(test)]
 mod risk_scoring_tests;
@@ -42,6 +45,7 @@ pub use docs::{
 };
 pub use exact::{exact_matches, exact_matches_in_sources, ExactHit, ExactKind};
 pub use file_text::{rank_files_by_text, FileTextHit};
+pub use grep_fallback::{grep_fallback, GrepFallback, GrepFileHit};
 
 // ── Project Rules Detection ──────────────────────────────────────────
 

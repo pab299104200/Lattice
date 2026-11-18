@@ -616,6 +616,70 @@ async fn overview_and_verification_describe_the_final_answer() {
     );
 }
 
+/// An unsure answer runs the search the agent would run next and returns it,
+/// stating what was searched; a sure answer does not.
+#[tokio::test]
+async fn an_unsure_answer_includes_the_search_it_ran() {
+    let fixture = DocsFixture::with_files(
+        "search-fallback",
+        &[
+            (
+                "server/audit/siem.py",
+                "def to_cef(event):\n    return 'CEF:0|' + str(_severity(event))\n\ndef _severity(event):\n    return 9 if event.kind == 'breakglass' else 3\n",
+            ),
+            (
+                "server/utils.py",
+                "def format_timestamp(value):\n    return str(value)\n",
+            ),
+        ],
+    );
+    let unsure = parse_tool_payload(
+        &fixture
+            .call(json!({"task": "rotate the quarterly vendor invoices", "render": "json"}))
+            .await,
+    );
+    let level = unsure["confidence"]["level"].as_str().unwrap_or("");
+    assert!(matches!(level, "weak" | "none"), "{unsure}");
+    let fallback = &unsure["search_fallback"];
+    assert!(
+        fallback["ran"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("rg -i -c"),
+        "{unsure}"
+    );
+    assert!(fallback["files_searched"].as_u64().is_some(), "{unsure}");
+    assert!(fallback["results"].is_array(), "{unsure}");
+
+    let sure = parse_tool_payload(
+        &fixture
+            .call(json!({"task": "where is to_cef defined", "render": "json"}))
+            .await,
+    );
+    assert_eq!(sure["confidence"]["level"], "exact", "{sure}");
+    assert!(sure.get("search_fallback").is_none(), "{sure}");
+
+    let markdown = fixture
+        .call(json!({"task": "make a breakglass event get a lower severity in the cef output"}))
+        .await;
+    let text = markdown["content"][0]["text"].as_str().unwrap_or("");
+    if text.contains("- Confidence: weak") || text.contains("- Confidence: none") {
+        assert!(text.contains("### Search results"), "{text}");
+        assert!(text.contains("Ran `rg -i -c"), "{text}");
+        assert!(
+            !text.contains("- If unsure:"),
+            "the search already ran: {text}"
+        );
+    }
+    let unsure_markdown = fixture
+        .call(json!({"task": "rotate the quarterly vendor invoices"}))
+        .await;
+    let text = unsure_markdown["content"][0]["text"].as_str().unwrap_or("");
+    assert!(text.contains("### Search results"), "{text}");
+    assert!(text.contains("Ran `rg -i -c"), "{text}");
+    assert!(text.len() <= 2_000, "{} bytes", text.len());
+}
+
 #[tokio::test]
 async fn default_markdown_render_names_the_governing_doc() {
     let fixture = DocsFixture::new("markdown");

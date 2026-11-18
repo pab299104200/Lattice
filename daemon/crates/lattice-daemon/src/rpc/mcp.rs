@@ -3982,120 +3982,135 @@ impl McpHandler {
         let query_for_docs = query.to_string();
         let exact_root = self.workspace_root.clone();
         let exact_files = self.indexed_source_files();
+        let exact_files_for_search = exact_files.clone();
         let git_intelligence = self.git_intelligence_snapshot();
         let published_health = self.published_health_facts();
-        let (bundle, delivery_mode, mode_reason, health_presentation, (docs_report, confidence)) =
-            match self
-                .run_query_job(move || {
-                    // Built once per request rather than once per bundle mode: a
-                    // score walks every input weight and the index ranks the whole
-                    // file population.
-                    let health = health_fact_index(
-                        engine.graph(),
-                        git_intelligence.as_ref(),
-                        published_health.as_ref(),
-                        false,
-                    );
-                    // Rank the governing docs first: the code their top sections
-                    // name joins the code query's results, so a request reaches
-                    // the implementing file through its spec.
-                    let docs_report = get_docs_capsule(
-                        engine.graph(),
-                        &query_for_docs,
-                        &entry_files_for_bundle,
-                        &entry_symbols_for_bundle,
-                        PREPARE_CHANGE_DOC_LIMIT,
-                    );
-                    add_doc_referenced_code(&mut capsule_for_bundle, &docs_report);
-                    // Files whose text uses the request's rare words, as grep
-                    // would find them; symbol-name matches alone miss code such as
-                    // a `readyz` endpoint or a `daily_quota_minutes` field.
-                    let text_hits = lattice_core::intelligence::rank_files_by_text(
-                        engine.graph(),
-                        &query_for_docs,
-                        TEXT_RANKED_PIVOT_FILES + TEXT_RANKED_CONTEXT_FILES,
-                    );
-                    add_text_ranked_code(&mut capsule_for_bundle, &text_hits);
-                    let compact_bundle = prepare_change(
+        let (
+            bundle,
+            delivery_mode,
+            mode_reason,
+            health_presentation,
+            (docs_report, confidence, search_fallback),
+        ) = match self
+            .run_query_job(move || {
+                // Built once per request rather than once per bundle mode: a
+                // score walks every input weight and the index ranks the whole
+                // file population.
+                let health = health_fact_index(
+                    engine.graph(),
+                    git_intelligence.as_ref(),
+                    published_health.as_ref(),
+                    false,
+                );
+                // Rank the governing docs first: the code their top sections
+                // name joins the code query's results, so a request reaches
+                // the implementing file through its spec.
+                let docs_report = get_docs_capsule(
+                    engine.graph(),
+                    &query_for_docs,
+                    &entry_files_for_bundle,
+                    &entry_symbols_for_bundle,
+                    PREPARE_CHANGE_DOC_LIMIT,
+                );
+                add_doc_referenced_code(&mut capsule_for_bundle, &docs_report);
+                // Files whose text uses the request's rare words, as grep
+                // would find them; symbol-name matches alone miss code such as
+                // a `readyz` endpoint or a `daily_quota_minutes` field.
+                let text_hits = lattice_core::intelligence::rank_files_by_text(
+                    engine.graph(),
+                    &query_for_docs,
+                    TEXT_RANKED_PIVOT_FILES + TEXT_RANKED_CONTEXT_FILES,
+                );
+                add_text_ranked_code(&mut capsule_for_bundle, &text_hits);
+                let compact_bundle = prepare_change(
+                    engine.graph(),
+                    &capsule_for_bundle,
+                    &entry_files_for_bundle,
+                    &entry_symbols_for_bundle,
+                    &project_rules,
+                    BundleMode::Compact,
+                    Some(&health),
+                );
+                let (delivery_mode, mode_reason) =
+                    select_task_bundle_mode(requested_mode, &compact_bundle);
+                let mut bundle = if matches!(delivery_mode, BundleMode::Full) {
+                    prepare_change(
                         engine.graph(),
                         &capsule_for_bundle,
                         &entry_files_for_bundle,
                         &entry_symbols_for_bundle,
                         &project_rules,
-                        BundleMode::Compact,
+                        BundleMode::Full,
                         Some(&health),
-                    );
-                    let (delivery_mode, mode_reason) =
-                        select_task_bundle_mode(requested_mode, &compact_bundle);
-                    let mut bundle = if matches!(delivery_mode, BundleMode::Full) {
-                        prepare_change(
-                            engine.graph(),
-                            &capsule_for_bundle,
-                            &entry_files_for_bundle,
-                            &entry_symbols_for_bundle,
-                            &project_rules,
-                            BundleMode::Full,
-                            Some(&health),
-                        )
-                    } else {
-                        compact_bundle
-                    };
-                    if !docs_targeted {
-                        remove_markdown_from_bundle(&mut bundle);
-                    }
-                    let text_ranked: Vec<&str> =
-                        text_hits.iter().map(|hit| hit.file.as_str()).collect();
-                    let name_ranked: Vec<String> = bundle
-                        .primary_files
-                        .iter()
-                        .chain(&bundle.secondary_files)
-                        .map(|file| file.file.clone())
-                        .collect();
-                    fuse_bundle_with_text_ranking(&mut bundle, &text_ranked);
-                    // An exact symbol name or verbatim text in the request is the
-                    // answer grep would give; it leads, at grep's line.
-                    let exact = lattice_core::intelligence::exact_matches_in_sources(
-                        engine.graph(),
-                        &query_for_docs,
-                        &exact_files,
-                        workspace_source_reader(&exact_root),
-                    );
-                    pin_exact_hits(&mut bundle, &exact);
-                    fill_missing_evidence(&mut bundle, &text_hits);
-                    describe_final_answer(&mut bundle, engine.graph(), &project_rules);
-                    let confidence = answer_confidence(
-                        &bundle,
-                        &name_ranked,
-                        &text_hits,
-                        &exact,
-                        &query_for_docs,
-                    );
-                    // Scored inside the job: the index borrows the graph snapshot
-                    // this closure owns, and only the rendered section escapes.
-                    let health_presentation = change_set_health_presentation(
-                        Some(&health),
-                        task_bundle_change_set(&bundle),
-                    );
-                    (
-                        bundle,
-                        delivery_mode,
-                        mode_reason,
-                        health_presentation,
-                        (docs_report, confidence),
                     )
-                })
-                .await
-            {
-                Ok(output) => output,
-                Err(error) => {
-                    return self.query_job_error_response(
-                        "prepare_change",
-                        query,
-                        response_options.render,
-                        error,
-                    )
+                } else {
+                    compact_bundle
+                };
+                if !docs_targeted {
+                    remove_markdown_from_bundle(&mut bundle);
                 }
-            };
+                let text_ranked: Vec<&str> =
+                    text_hits.iter().map(|hit| hit.file.as_str()).collect();
+                let name_ranked: Vec<String> = bundle
+                    .primary_files
+                    .iter()
+                    .chain(&bundle.secondary_files)
+                    .map(|file| file.file.clone())
+                    .collect();
+                fuse_bundle_with_text_ranking(&mut bundle, &text_ranked);
+                // An exact symbol name or verbatim text in the request is the
+                // answer grep would give; it leads, at grep's line.
+                let exact = lattice_core::intelligence::exact_matches_in_sources(
+                    engine.graph(),
+                    &query_for_docs,
+                    &exact_files,
+                    workspace_source_reader(&exact_root),
+                );
+                pin_exact_hits(&mut bundle, &exact);
+                fill_missing_evidence(&mut bundle, &text_hits);
+                describe_final_answer(&mut bundle, engine.graph(), &project_rules);
+                let mut confidence =
+                    answer_confidence(&bundle, &name_ranked, &text_hits, &exact, &query_for_docs);
+                // Not sure: run the search the agent would run next, here,
+                // and return it with what was searched.
+                let search_fallback =
+                    matches!(confidence["level"].as_str(), Some("weak") | Some("none")).then(
+                        || {
+                            let found = lattice_core::intelligence::grep_fallback(
+                                &exact_files_for_search,
+                                &query_for_docs,
+                                workspace_source_reader(&exact_root),
+                            );
+                            if let Some(object) = confidence.as_object_mut() {
+                                object.insert("fallback".into(), json!(found.command));
+                            }
+                            search_fallback_value(&found)
+                        },
+                    );
+                // Scored inside the job: the index borrows the graph snapshot
+                // this closure owns, and only the rendered section escapes.
+                let health_presentation =
+                    change_set_health_presentation(Some(&health), task_bundle_change_set(&bundle));
+                (
+                    bundle,
+                    delivery_mode,
+                    mode_reason,
+                    health_presentation,
+                    (docs_report, confidence, search_fallback),
+                )
+            })
+            .await
+        {
+            Ok(output) => output,
+            Err(error) => {
+                return self.query_job_error_response(
+                    "prepare_change",
+                    query,
+                    response_options.render,
+                    error,
+                )
+            }
+        };
         let metadata = WorkflowRunMetadata {
             delivery_mode: delivery_mode.as_str().to_string(),
             wire_format: "standard".to_string(),
@@ -4132,6 +4147,7 @@ impl McpHandler {
         let answer = workflow_v2::prepare_change::PrepareChangeAnswer {
             bundle: workflow_bundle,
             confidence,
+            search_fallback,
             docs: docs_report
                 .docs
                 .iter()
@@ -12526,6 +12542,22 @@ fn pin_exact_hits_in_capsule(
     capsule.pivots = pinned;
 }
 
+/// The search that ran for an unsure answer, as returned to the agent.
+fn search_fallback_value(found: &lattice_core::intelligence::GrepFallback) -> Value {
+    json!({
+        "ran": found.command,
+        "words": found.words,
+        "files_searched": found.files_searched,
+        "note": "run by Lattice because the answer is not sure; files ranked by how many of the words they contain",
+        "results": found.files.iter().map(|hit| json!({
+            "file": hit.file,
+            "words": hit.words,
+            "matches": hit.matches,
+            "lines": hit.lines.iter().map(|(line, text)| json!({"line": line, "text": text})).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
 /// Re-derive what describes the answer from its final order: the tests (for
 /// the top files, ranked) and the overview (where to start and why). Both
 /// were computed for the files before fusion and exact pinning, so they
@@ -12573,9 +12605,12 @@ fn describe_final_answer(
 
     let start = match bundle.symbols.first() {
         Some(symbol) => {
+            // Internal one-word labels ("capsule", "pivot") explain nothing to
+            // an agent; the first reason written as a phrase does.
             let why = symbol
                 .evidence
-                .first()
+                .iter()
+                .find(|reason| reason.contains(' '))
                 .map(|reason| format!(" ({reason})"))
                 .unwrap_or_default();
             format!(
@@ -15886,6 +15921,86 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .starts_with("rg -n -i"));
+    }
+
+    /// A weak answer to a long agent prompt (Eagle h7) rendered 2,175 bytes,
+    /// over the 2,000-byte default Markdown contract, once search results
+    /// were added; and the overview's reason was the internal label "capsule".
+    #[test]
+    fn markdown_with_search_results_stays_within_the_default_contract() {
+        let long_path = |i: usize| {
+            format!("server/src/mfa_auth_server/subsystem_{i}/module_with_a_long_name.py")
+        };
+        let value = json!({
+            "overview": "Start at `x.py:1` `f`.",
+            "confidence": {"level": "weak", "reason": "the symbol-name and file-text rankings disagree on the top file (a very long explanation of which ranking supported which file)", "fallback": "rg -i -c -e 'a'"},
+            "docs": (0..3).map(|i| json!({"file": format!("docs/functional/document-{i}.md"), "symbol": "1.2 A fairly long governing section heading that names the rule"})).collect::<Vec<_>>(),
+            "search_fallback": {
+                "ran": format!("rg -i -c {}", (0..20).map(|i| format!("-e 'word{i}'")).collect::<Vec<_>>().join(" ")),
+                "files_searched": 158,
+                "results": (0..5).map(|i| json!({
+                    "file": long_path(i),
+                    "words": ["handling", "blocking", "denial", "working", "today"],
+                    "lines": [{"line": 71, "text": "consumed_today_minutes: int = 0  # a long line of code with a comment that keeps going on"}],
+                })).collect::<Vec<_>>(),
+            },
+            "ranked_pivots": (0..6).map(|i| json!({"file": long_path(i + 10), "line": 82, "symbol": "IdentityResolver.resolve_identity_for_logon"})).collect::<Vec<_>>(),
+            "relevant_context": (0..8).map(|i| json!({"file": long_path(i + 20)})).collect::<Vec<_>>(),
+            "verification_commands": ["Run targeted test file server/tests/test_identity_resolver_long_name.py", "Run targeted test file server/tests/test_auth_session.py"],
+            "context_handle": "ctx-18e9311a29a7e4e8-835",
+            "omitted_items": {"ranked_pivots": 3, "relevant_context": 5},
+        });
+        let wrapped = super::wrap_workflow_tool_result(value, super::WorkflowRenderMode::Markdown);
+        let text = wrapped["content"][0]["text"].as_str().expect("text");
+        assert!(text.contains("### Search results"), "{text}");
+        assert!(text.contains("### Working set"), "{text}");
+        assert!(text.len() <= 2_000, "{} bytes:\n{text}", text.len());
+    }
+
+    #[test]
+    fn the_overview_reason_is_never_an_internal_label() {
+        let mut bundle = TaskBundle {
+            query: String::new(),
+            intent: QueryIntent::FixBug,
+            overview: String::new(),
+            suggested_expand: None,
+            primary_files: Vec::new(),
+            secondary_files: Vec::new(),
+            symbols: vec![SymbolRecommendation {
+                symbol: "IdentityResolver".to_string(),
+                symbol_handle: None,
+                kind: "class".to_string(),
+                file: "server/auth/identity_resolver.py".to_string(),
+                line: 82,
+                role: "pivot".to_string(),
+                score: 1.0,
+                confidence_band: "medium".to_string(),
+                evidence: vec![
+                    "capsule".to_string(),
+                    "file text matches block, user".to_string(),
+                ],
+            }],
+            tests: Vec::new(),
+            test_gaps: Vec::new(),
+            matched_rules: Vec::new(),
+            memories: Vec::new(),
+            memory_highlights: Vec::new(),
+            risks: Vec::new(),
+            rationale: Vec::new(),
+            stats: None,
+        };
+        let graph = lattice_core::graph::CodeGraph::new();
+        super::describe_final_answer(&mut bundle, &graph, &[]);
+        assert!(
+            !bundle.overview.contains("(capsule)"),
+            "{}",
+            bundle.overview
+        );
+        assert!(
+            bundle.overview.contains("file text matches block, user"),
+            "{}",
+            bundle.overview
+        );
     }
 
     #[test]
@@ -20931,8 +21046,11 @@ fn wrap_workflow_tool_result(value: Value, render: WorkflowRenderMode) -> Value 
             let working_set = markdown_working_set_section(&value)
                 .map(|section| format!("\n\n{section}"))
                 .unwrap_or_default();
+            let search_results = markdown_search_fallback_section(&value)
+                .map(|section| format!("\n\n{section}"))
+                .unwrap_or_default();
             wrap_text_result(format!(
-                "{partial_warning}{freshness_banner}### Summary\n{summary}{working_set}{memory_section}{delivery_receipts}{delivery_degradation}"
+                "{partial_warning}{freshness_banner}### Summary\n{summary}{search_results}{working_set}{memory_section}{delivery_receipts}{delivery_degradation}"
             ))
         }
     }
@@ -20946,12 +21064,85 @@ const MARKDOWN_WORKING_SET_PIVOTS: usize = 6;
 const MARKDOWN_WORKING_SET_FILES: usize = 8;
 const MARKDOWN_VERIFICATION_COMMANDS: usize = 2;
 
+/// Files listed in the Markdown "Search results" section.
+const MARKDOWN_SEARCH_FILES: usize = 3;
+const MARKDOWN_SEARCH_WORDS: usize = 3;
+/// With search results shown, the working set lists fewer items, so the
+/// default render stays within its 2,000-byte contract.
+const MARKDOWN_WORKING_SET_PIVOTS_WITH_SEARCH: usize = 4;
+const MARKDOWN_WORKING_SET_FILES_WITH_SEARCH: usize = 6;
+
+/// The search Lattice ran for an unsure answer: the command, how much it
+/// searched, and one matching line per file.
+fn markdown_search_fallback_section(value: &Value) -> Option<String> {
+    let object = value.as_object()?;
+    let fallback = object_get(object, &["search_fallback"])?.as_object()?;
+    let ran = fallback.get("ran").and_then(Value::as_str)?;
+    let searched = fallback
+        .get("files_searched")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let results: Vec<&serde_json::Map<String, Value>> = fallback
+        .get("results")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .take(MARKDOWN_SEARCH_FILES)
+        .collect();
+    let mut lines = vec![format!(
+        "Ran `{}` over {searched} indexed files because the answer is not sure.",
+        truncate_text_value(ran, 80)
+    )];
+    if results.is_empty() {
+        lines.push("- No file contains any of the searched words.".to_string());
+    }
+    for result in results {
+        let file = result.get("file").and_then(Value::as_str).unwrap_or("");
+        let words = result
+            .get("words")
+            .and_then(Value::as_array)
+            .map(|words| {
+                words
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .take(MARKDOWN_SEARCH_WORDS)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let first_line = result
+            .get("lines")
+            .and_then(Value::as_array)
+            .and_then(|lines| lines.first())
+            .and_then(Value::as_object);
+        match first_line {
+            Some(line) => lines.push(format!(
+                "- `{file}:{}` ({words}) {}",
+                line.get("line").and_then(Value::as_u64).unwrap_or(0),
+                truncate_text_value(line.get("text").and_then(Value::as_str).unwrap_or(""), 50)
+            )),
+            None => lines.push(format!("- `{file}` ({words})")),
+        }
+    }
+    Some(format!("### Search results\n{}", lines.join("\n")))
+}
+
 /// The working set in the default Markdown render: the ranked code locations
 /// (`file:line` and symbol), further relevant files, how to verify, and the
 /// handle for expanding the rest. Without it an agent using the default render
 /// saw only the overview and had to call again with `render: json`.
 fn markdown_working_set_section(value: &Value) -> Option<String> {
     let object = value.as_object()?;
+    let with_search = object_get(object, &["search_fallback"]).is_some();
+    let (max_pivots, max_files) = if with_search {
+        (
+            MARKDOWN_WORKING_SET_PIVOTS_WITH_SEARCH,
+            MARKDOWN_WORKING_SET_FILES_WITH_SEARCH,
+        )
+    } else {
+        (MARKDOWN_WORKING_SET_PIVOTS, MARKDOWN_WORKING_SET_FILES)
+    };
     let text = |item: &serde_json::Map<String, Value>, keys: &[&str]| {
         object_get(item, keys)
             .and_then(Value::as_str)
@@ -20966,7 +21157,7 @@ fn markdown_working_set_section(value: &Value) -> Option<String> {
         .into_iter()
         .flatten()
         .filter_map(Value::as_object)
-        .take(MARKDOWN_WORKING_SET_PIVOTS)
+        .take(max_pivots)
     {
         let Some(file) = text(pivot, &["file", "f"]) else {
             continue;
@@ -20990,7 +21181,7 @@ fn markdown_working_set_section(value: &Value) -> Option<String> {
         .flatten()
         .filter_map(Value::as_object)
     {
-        if files_listed.len() >= MARKDOWN_WORKING_SET_FILES {
+        if files_listed.len() >= max_files {
             break;
         }
         let Some(file) = text(item, &["file", "f"]) else {
@@ -21010,7 +21201,11 @@ fn markdown_working_set_section(value: &Value) -> Option<String> {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .take(MARKDOWN_VERIFICATION_COMMANDS)
+        .take(if with_search {
+            1
+        } else {
+            MARKDOWN_VERIFICATION_COMMANDS
+        })
     {
         lines.push(format!("- Verify: {}", truncate_text_value(command, 100)));
     }
@@ -21540,11 +21735,14 @@ fn build_tool_result_summary(value: &Value) -> Option<String> {
                 .unwrap_or_default();
             lines.push(format!("- Confidence: {level}{reason}"));
         }
+        let search_ran = object_get(object, &["search_fallback"]).is_some();
         if let Some(fallback) = confidence.get("fallback").and_then(Value::as_str) {
-            lines.push(format!(
-                "- If unsure: `{}`",
-                truncate_text_value(fallback, 120)
-            ));
+            if !search_ran {
+                lines.push(format!(
+                    "- If unsure: `{}`",
+                    truncate_text_value(fallback, 120)
+                ));
+            }
         }
     }
 
