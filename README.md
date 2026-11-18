@@ -93,6 +93,26 @@ Install the official archive into a persistent user directory and check its publ
 export ORT_DYLIB_PATH="$HOME/.local/share/lattice/onnxruntime/onnxruntime-osx-arm64-1.23.2/lib/libonnxruntime.1.23.2.dylib"
 ```
 
+If the GitHub release download returns 404, the same native library ships in Microsoft's official `onnxruntime` wheel on PyPI. A wheel is a zip archive; only the library is extracted, and Python is not used at runtime. The SHA-256 below is the one PyPI publishes for this file (`https://pypi.org/pypi/onnxruntime/1.23.2/json`):
+
+```bash
+(
+  set -eu
+  runtime_dir="$HOME/.local/share/lattice/onnxruntime/pypi-1.23.2"
+  mkdir -p "$runtime_dir"
+  cd "$runtime_dir"
+  curl --fail --location --output ort.whl \
+    https://files.pythonhosted.org/packages/1b/9e/f748cd64161213adeef83d0cb16cb8ace1e62fa501033acdd9f9341fff57/onnxruntime-1.23.2-cp312-cp312-macosx_13_0_arm64.whl
+  echo 'b8f029a6b98d3cf5be564d52802bb50a8489ab73409fa9db0bf583eabb7c2321  ort.whl' \
+    | shasum -a 256 -c -
+  unzip -o -j ort.whl 'onnxruntime/capi/libonnxruntime*.dylib' -d lib
+  rm ort.whl
+)
+export ORT_DYLIB_PATH="$HOME/.local/share/lattice/onnxruntime/pypi-1.23.2/lib/libonnxruntime.1.23.2.dylib"
+```
+
+The same approach works on other platforms with the matching wheel from the PyPI file list and its published hash; the library is under `onnxruntime/capi/` in every wheel.
+
 #### Linux (x64)
 
 Run in Bash with `curl`, `tar`, and `sha256sum` installed. This example is for an x64 Lattice executable and uses the CPU runtime; no CUDA installation is needed.
