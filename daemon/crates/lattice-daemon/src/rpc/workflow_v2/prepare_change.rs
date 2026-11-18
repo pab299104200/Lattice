@@ -29,4 +29,6 @@ pub struct PrepareChangeAnswer {
     pub bundle: WorkflowBundle,
     /// Governing doc sections (architecture, functional spec, manual), best first.
     pub docs: Vec<Pivot>,
+    /// How sure the answer is and why; a grep fallback when it is not.
+    pub confidence: serde_json::Value,
 }

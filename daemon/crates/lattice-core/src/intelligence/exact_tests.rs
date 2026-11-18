@@ -129,12 +129,63 @@ fn module_level_text_is_found_in_the_file_source() {
         exact_matches(&graph, query).is_empty(),
         "no symbol body holds it"
     );
-    let hits = super::exact::exact_matches_in_sources(&graph, query, |file| {
+    let hits = super::exact::exact_matches_in_sources(&graph, query, &[], |file| {
         (file == "server/api/schemas.py").then(|| source.to_string())
     });
     let first = hits.first().expect("found in the source");
     assert_eq!(
         (first.file.as_str(), first.line),
         ("server/api/schemas.py", 1)
+    );
+}
+
+/// Eagle small lookups (held-out half): `const options` sits inside an
+/// anonymous event-listener callback in `sw.js`, and `WEB_CONCURRENCY` is read
+/// by module-level code in `gunicorn.conf.py`. No symbol body holds either;
+/// grep reads the file, and so must the fallback.
+#[test]
+fn definitions_and_names_outside_any_symbol_are_found_in_the_source() {
+    // Neither file has a named symbol, so neither is in the graph's nodes.
+    let worker = "self.addEventListener('push', (event) => {\n  const options = { body: event.data };\n  event.waitUntil(self.registration.showNotification('x', options));\n});\n";
+    let config = "import os\n\nworkers = int(os.environ.get(\"WEB_CONCURRENCY\", \"2\"))\n";
+    let test = "const options = [1, 2];\ntest('renders', () => { render(options); });\n";
+    let mut builder = GraphBuilder::new();
+    builder.add_file(parse_file("server/pwa/sw.js", worker).unwrap());
+    builder.add_file(parse_file("server/gunicorn.conf.py", config).unwrap());
+    builder.add_file(parse_file("web/Select.test.tsx", test).unwrap());
+    let graph = builder.build();
+    let sources = |file: &str| match file {
+        "server/pwa/sw.js" => Some(worker.to_string()),
+        "server/gunicorn.conf.py" => Some(config.to_string()),
+        "web/Select.test.tsx" => Some(test.to_string()),
+        _ => None,
+    };
+    let indexed: Vec<String> = [
+        "server/pwa/sw.js",
+        "server/gunicorn.conf.py",
+        "web/Select.test.tsx",
+    ]
+    .iter()
+    .map(|file| file.to_string())
+    .collect();
+    let hits = super::exact::exact_matches_in_sources(
+        &graph,
+        "where is options defined",
+        &indexed,
+        sources,
+    );
+    let first = hits.first().expect("a definition");
+    assert_eq!(
+        (first.file.as_str(), first.line),
+        ("server/pwa/sw.js", 2),
+        "{hits:?}"
+    );
+
+    let hits = super::exact::exact_matches_in_sources(&graph, "WEB_CONCURRENCY", &indexed, sources);
+    let first = hits.first().expect("a reference");
+    assert_eq!(
+        (first.file.as_str(), first.line),
+        ("server/gunicorn.conf.py", 3),
+        "{hits:?}"
     );
 }

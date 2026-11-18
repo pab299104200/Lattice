@@ -1165,6 +1165,16 @@ impl McpHandler {
         })
     }
 
+    /// Every parsed source file, including files without a named symbol (the
+    /// graph has no node for those). Never waits on a busy indexer: without
+    /// the list, the files that do have symbols are still searched.
+    fn indexed_source_files(&self) -> Vec<String> {
+        self.indexer
+            .try_lock()
+            .map(|indexer| indexer.parsed_files().keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// Wait up to `first_graph_wait` while the workspace is indexing and no
     /// graph has been published yet. Returns at once otherwise.
     async fn wait_for_first_graph(&self) {
@@ -3720,6 +3730,7 @@ impl McpHandler {
         };
         let query_owned = query.to_string();
         let workspace_root = self.workspace_root.to_string_lossy().to_string();
+        let exact_files = self.indexed_source_files();
         let deadline = request_control::current().map(|control| control.deadline());
         // Q2: opt-in to the principled retrieval_v1 ranker for the context tool,
         // adapted into the same capsule schema. Default OFF — the heuristic
@@ -3791,6 +3802,7 @@ impl McpHandler {
                     lattice_core::intelligence::exact_matches_in_sources(
                         engine.graph(),
                         &query_owned,
+                        &exact_files,
                         workspace_source_reader(std::path::Path::new(&workspace_root)),
                     );
                 pin_exact_hits_in_capsule(&mut capsule, &exact);
@@ -3969,101 +3981,120 @@ impl McpHandler {
         let mut capsule_for_bundle = capsule.clone();
         let query_for_docs = query.to_string();
         let exact_root = self.workspace_root.clone();
+        let exact_files = self.indexed_source_files();
         let git_intelligence = self.git_intelligence_snapshot();
         let published_health = self.published_health_facts();
-        let (bundle, delivery_mode, mode_reason, health_presentation, docs_report) = match self
-            .run_query_job(move || {
-                // Built once per request rather than once per bundle mode: a
-                // score walks every input weight and the index ranks the whole
-                // file population.
-                let health = health_fact_index(
-                    engine.graph(),
-                    git_intelligence.as_ref(),
-                    published_health.as_ref(),
-                    false,
-                );
-                // Rank the governing docs first: the code their top sections
-                // name joins the code query's results, so a request reaches
-                // the implementing file through its spec.
-                let docs_report = get_docs_capsule(
-                    engine.graph(),
-                    &query_for_docs,
-                    &entry_files_for_bundle,
-                    &entry_symbols_for_bundle,
-                    PREPARE_CHANGE_DOC_LIMIT,
-                );
-                add_doc_referenced_code(&mut capsule_for_bundle, &docs_report);
-                // Files whose text uses the request's rare words, as grep
-                // would find them; symbol-name matches alone miss code such as
-                // a `readyz` endpoint or a `daily_quota_minutes` field.
-                let text_hits = lattice_core::intelligence::rank_files_by_text(
-                    engine.graph(),
-                    &query_for_docs,
-                    TEXT_RANKED_PIVOT_FILES + TEXT_RANKED_CONTEXT_FILES,
-                );
-                add_text_ranked_code(&mut capsule_for_bundle, &text_hits);
-                let compact_bundle = prepare_change(
-                    engine.graph(),
-                    &capsule_for_bundle,
-                    &entry_files_for_bundle,
-                    &entry_symbols_for_bundle,
-                    &project_rules,
-                    BundleMode::Compact,
-                    Some(&health),
-                );
-                let (delivery_mode, mode_reason) =
-                    select_task_bundle_mode(requested_mode, &compact_bundle);
-                let mut bundle = if matches!(delivery_mode, BundleMode::Full) {
-                    prepare_change(
+        let (bundle, delivery_mode, mode_reason, health_presentation, (docs_report, confidence)) =
+            match self
+                .run_query_job(move || {
+                    // Built once per request rather than once per bundle mode: a
+                    // score walks every input weight and the index ranks the whole
+                    // file population.
+                    let health = health_fact_index(
+                        engine.graph(),
+                        git_intelligence.as_ref(),
+                        published_health.as_ref(),
+                        false,
+                    );
+                    // Rank the governing docs first: the code their top sections
+                    // name joins the code query's results, so a request reaches
+                    // the implementing file through its spec.
+                    let docs_report = get_docs_capsule(
+                        engine.graph(),
+                        &query_for_docs,
+                        &entry_files_for_bundle,
+                        &entry_symbols_for_bundle,
+                        PREPARE_CHANGE_DOC_LIMIT,
+                    );
+                    add_doc_referenced_code(&mut capsule_for_bundle, &docs_report);
+                    // Files whose text uses the request's rare words, as grep
+                    // would find them; symbol-name matches alone miss code such as
+                    // a `readyz` endpoint or a `daily_quota_minutes` field.
+                    let text_hits = lattice_core::intelligence::rank_files_by_text(
+                        engine.graph(),
+                        &query_for_docs,
+                        TEXT_RANKED_PIVOT_FILES + TEXT_RANKED_CONTEXT_FILES,
+                    );
+                    add_text_ranked_code(&mut capsule_for_bundle, &text_hits);
+                    let compact_bundle = prepare_change(
                         engine.graph(),
                         &capsule_for_bundle,
                         &entry_files_for_bundle,
                         &entry_symbols_for_bundle,
                         &project_rules,
-                        BundleMode::Full,
+                        BundleMode::Compact,
                         Some(&health),
+                    );
+                    let (delivery_mode, mode_reason) =
+                        select_task_bundle_mode(requested_mode, &compact_bundle);
+                    let mut bundle = if matches!(delivery_mode, BundleMode::Full) {
+                        prepare_change(
+                            engine.graph(),
+                            &capsule_for_bundle,
+                            &entry_files_for_bundle,
+                            &entry_symbols_for_bundle,
+                            &project_rules,
+                            BundleMode::Full,
+                            Some(&health),
+                        )
+                    } else {
+                        compact_bundle
+                    };
+                    if !docs_targeted {
+                        remove_markdown_from_bundle(&mut bundle);
+                    }
+                    let text_ranked: Vec<&str> =
+                        text_hits.iter().map(|hit| hit.file.as_str()).collect();
+                    let name_ranked: Vec<String> = bundle
+                        .primary_files
+                        .iter()
+                        .chain(&bundle.secondary_files)
+                        .map(|file| file.file.clone())
+                        .collect();
+                    fuse_bundle_with_text_ranking(&mut bundle, &text_ranked);
+                    // An exact symbol name or verbatim text in the request is the
+                    // answer grep would give; it leads, at grep's line.
+                    let exact = lattice_core::intelligence::exact_matches_in_sources(
+                        engine.graph(),
+                        &query_for_docs,
+                        &exact_files,
+                        workspace_source_reader(&exact_root),
+                    );
+                    pin_exact_hits(&mut bundle, &exact);
+                    fill_missing_evidence(&mut bundle, &text_hits);
+                    let confidence = answer_confidence(
+                        &bundle,
+                        &name_ranked,
+                        &text_hits,
+                        &exact,
+                        &query_for_docs,
+                    );
+                    // Scored inside the job: the index borrows the graph snapshot
+                    // this closure owns, and only the rendered section escapes.
+                    let health_presentation = change_set_health_presentation(
+                        Some(&health),
+                        task_bundle_change_set(&bundle),
+                    );
+                    (
+                        bundle,
+                        delivery_mode,
+                        mode_reason,
+                        health_presentation,
+                        (docs_report, confidence),
                     )
-                } else {
-                    compact_bundle
-                };
-                if !docs_targeted {
-                    remove_markdown_from_bundle(&mut bundle);
+                })
+                .await
+            {
+                Ok(output) => output,
+                Err(error) => {
+                    return self.query_job_error_response(
+                        "prepare_change",
+                        query,
+                        response_options.render,
+                        error,
+                    )
                 }
-                let text_ranked: Vec<&str> =
-                    text_hits.iter().map(|hit| hit.file.as_str()).collect();
-                fuse_bundle_with_text_ranking(&mut bundle, &text_ranked);
-                // An exact symbol name or verbatim text in the request is the
-                // answer grep would give; it leads, at grep's line.
-                let exact = lattice_core::intelligence::exact_matches_in_sources(
-                    engine.graph(),
-                    &query_for_docs,
-                    workspace_source_reader(&exact_root),
-                );
-                pin_exact_hits(&mut bundle, &exact);
-                // Scored inside the job: the index borrows the graph snapshot
-                // this closure owns, and only the rendered section escapes.
-                let health_presentation =
-                    change_set_health_presentation(Some(&health), task_bundle_change_set(&bundle));
-                (
-                    bundle,
-                    delivery_mode,
-                    mode_reason,
-                    health_presentation,
-                    docs_report,
-                )
-            })
-            .await
-        {
-            Ok(output) => output,
-            Err(error) => {
-                return self.query_job_error_response(
-                    "prepare_change",
-                    query,
-                    response_options.render,
-                    error,
-                )
-            }
-        };
+            };
         let metadata = WorkflowRunMetadata {
             delivery_mode: delivery_mode.as_str().to_string(),
             wire_format: "standard".to_string(),
@@ -4099,6 +4130,7 @@ impl McpHandler {
         attach_health_presentation(&mut workflow_bundle.structured_payload, health_presentation);
         let answer = workflow_v2::prepare_change::PrepareChangeAnswer {
             bundle: workflow_bundle,
+            confidence,
             docs: docs_report
                 .docs
                 .iter()
@@ -6943,9 +6975,11 @@ impl McpHandler {
 
         // Exact hits lead, as grep would answer them: the definition of a
         // named symbol, or the line holding verbatim text.
+        let exact_files = self.indexed_source_files();
         let exact = lattice_core::intelligence::exact_matches_in_sources(
             engine.graph(),
             pattern,
+            &exact_files,
             workspace_source_reader(&self.workspace_root),
         );
         let mut results: Vec<Value> = exact
@@ -12491,6 +12525,110 @@ fn pin_exact_hits_in_capsule(
     capsule.pivots = pinned;
 }
 
+/// Give every listed symbol a reason. Items the ranking reached without
+/// recorded evidence get the factual one: the file-text words they matched, a
+/// symbol-name match, or a code-graph relation.
+fn fill_missing_evidence(
+    bundle: &mut lattice_core::intelligence::TaskBundle,
+    text_hits: &[lattice_core::intelligence::FileTextHit],
+) {
+    for symbol in bundle
+        .symbols
+        .iter_mut()
+        .filter(|symbol| symbol.evidence.is_empty())
+    {
+        let reason = match text_hits.iter().find(|hit| hit.file == symbol.file) {
+            Some(hit) if !hit.matched.is_empty() => format!(
+                "file text matches {}",
+                hit.matched
+                    .iter()
+                    .take(4)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            _ if symbol.role == "pivot" => "symbol name matches the request".to_string(),
+            _ => "related to the top matches through the code graph".to_string(),
+        };
+        symbol.evidence.push(reason);
+    }
+}
+
+/// How sure the answer is, from evidence an agent can check:
+/// - `exact`: a named symbol or verbatim text was found and leads;
+/// - `strong`: the top file is in the top 3 of both independent rankings
+///   (symbol names and file text);
+/// - `weak`: there are results but the two rankings disagree on the top;
+/// - `none`: no code was found.
+/// `weak` and `none` carry a grep command for the request's rarest words.
+fn answer_confidence(
+    bundle: &lattice_core::intelligence::TaskBundle,
+    name_ranked: &[String],
+    text_hits: &[lattice_core::intelligence::FileTextHit],
+    exact: &[lattice_core::intelligence::ExactHit],
+    query: &str,
+) -> Value {
+    use lattice_core::intelligence::ExactKind;
+    if let Some(hit) = exact.first() {
+        let reason = match hit.kind {
+            ExactKind::Name => format!(
+                "exact name match `{}` at {}:{}",
+                hit.matched, hit.file, hit.line
+            ),
+            ExactKind::Text => format!("exact text found at {}:{}", hit.file, hit.line),
+        };
+        return json!({"level": "exact", "reason": reason});
+    }
+    let top = bundle
+        .symbols
+        .first()
+        .map(|symbol| symbol.file.clone())
+        .or_else(|| bundle.primary_files.first().map(|file| file.file.clone()));
+    let fallback = grep_fallback(text_hits, query);
+    let Some(top) = top else {
+        return json!({
+            "level": "none",
+            "reason": "no code matched the request",
+            "fallback": fallback,
+        });
+    };
+    let by_names = name_ranked.iter().take(3).any(|file| *file == top);
+    let by_text = text_hits.iter().take(3).any(|hit| hit.file == top);
+    if by_names && by_text {
+        return json!({
+            "level": "strong",
+            "reason": format!("{top} is in the top 3 by both symbol names and file text"),
+        });
+    }
+    json!({
+        "level": "weak",
+        "reason": format!(
+            "the symbol-name and file-text rankings disagree on the top file ({top} is in the top 3 by {})",
+            if by_names { "names only" } else if by_text { "file text only" } else { "neither" }
+        ),
+        "fallback": fallback,
+    })
+}
+
+/// A grep command for the request's rarest matched words, for answers that
+/// are not sure.
+fn grep_fallback(text_hits: &[lattice_core::intelligence::FileTextHit], query: &str) -> String {
+    let mut words: Vec<String> = text_hits
+        .first()
+        .map(|hit| hit.matched.iter().take(3).cloned().collect())
+        .unwrap_or_default();
+    if words.is_empty() {
+        let mut candidates: Vec<&str> = query
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|word| word.len() >= 5)
+            .collect();
+        candidates.sort_by_key(|word| std::cmp::Reverse(word.len()));
+        words = candidates.into_iter().take(3).map(str::to_string).collect();
+    }
+    let patterns: Vec<String> = words.iter().map(|word| format!("-e '{word}'")).collect();
+    format!("rg -n -i {}", patterns.join(" "))
+}
+
 /// The usual reciprocal-rank-fusion constant.
 const RRF_K: f64 = 60.0;
 
@@ -15582,6 +15720,99 @@ mod tests {
         assert!(value["risks"]
             .as_array()
             .is_some_and(|risks| !risks.is_empty()));
+    }
+
+    #[test]
+    fn answer_confidence_levels_follow_the_evidence() {
+        use lattice_core::intelligence::{ExactHit, ExactKind, FileTextHit};
+        let file = |name: &str| FileRecommendation {
+            file: name.to_string(),
+            score: 1.0,
+            confidence_band: "medium".to_string(),
+            evidence: Vec::new(),
+            reasons: Vec::new(),
+        };
+        let bundle = |files: &[&str]| TaskBundle {
+            query: String::new(),
+            intent: QueryIntent::FixBug,
+            overview: String::new(),
+            suggested_expand: None,
+            primary_files: files.iter().map(|f| file(f)).collect(),
+            secondary_files: Vec::new(),
+            symbols: Vec::new(),
+            tests: Vec::new(),
+            test_gaps: Vec::new(),
+            matched_rules: Vec::new(),
+            memories: Vec::new(),
+            memory_highlights: Vec::new(),
+            risks: Vec::new(),
+            rationale: Vec::new(),
+            stats: None,
+        };
+        let text = |files: &[&str]| -> Vec<FileTextHit> {
+            files
+                .iter()
+                .map(|f| FileTextHit {
+                    file: f.to_string(),
+                    score: 1.0,
+                    best_symbol: None,
+                    best_line: 1,
+                    best_kind: String::new(),
+                    matched: vec!["readiness".to_string(), "store".to_string()],
+                })
+                .collect()
+        };
+        let names = |files: &[&str]| files.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+
+        let exact = [ExactHit {
+            file: "a.py".to_string(),
+            line: 3,
+            symbol: Some("f".to_string()),
+            symbol_kind: "fn".to_string(),
+            kind: ExactKind::Name,
+            matched: "f".to_string(),
+        }];
+        let level = |value: Value| value["level"].as_str().unwrap_or("").to_string();
+        assert_eq!(
+            level(super::answer_confidence(
+                &bundle(&["a.py"]),
+                &[],
+                &[],
+                &exact,
+                "f"
+            )),
+            "exact"
+        );
+
+        // Both rankings put the top file in their top 3.
+        let agreed = super::answer_confidence(
+            &bundle(&["a.py", "b.py"]),
+            &names(&["b.py", "a.py"]),
+            &text(&["a.py", "c.py"]),
+            &[],
+            "make readiness report the store",
+        );
+        assert_eq!(level(agreed.clone()), "strong", "{agreed}");
+        assert!(agreed.get("fallback").is_none());
+
+        // Only one ranking supports the top file.
+        let disputed = super::answer_confidence(
+            &bundle(&["a.py"]),
+            &names(&["x.py", "y.py", "z.py", "a.py"]),
+            &text(&["a.py"]),
+            &[],
+            "make readiness report the store",
+        );
+        assert_eq!(level(disputed.clone()), "weak", "{disputed}");
+        assert_eq!(disputed["fallback"], "rg -n -i -e 'readiness' -e 'store'");
+
+        let nothing =
+            super::answer_confidence(&bundle(&[]), &[], &[], &[], "rotate the keys monthly");
+        assert_eq!(level(nothing.clone()), "none");
+        assert!(nothing["fallback"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("rg -n -i"));
     }
 
     #[test]
@@ -21225,6 +21456,23 @@ fn build_tool_result_summary(value: &Value) -> Option<String> {
             "- Overview: {}",
             truncate_text_value(overview, MARKDOWN_OVERVIEW_CHARS)
         ));
+    }
+
+    // How far to trust the answer, and what to grep for when it is not sure.
+    if let Some(confidence) = object_get(object, &["confidence", "cf"]).and_then(Value::as_object) {
+        if let Some(level) = object_get(confidence, &["level", "lv"]).and_then(Value::as_str) {
+            let reason = object_get(confidence, &["reason", "r"])
+                .and_then(Value::as_str)
+                .map(|reason| format!(" — {}", truncate_text_value(reason, 140)))
+                .unwrap_or_default();
+            lines.push(format!("- Confidence: {level}{reason}"));
+        }
+        if let Some(fallback) = confidence.get("fallback").and_then(Value::as_str) {
+            lines.push(format!(
+                "- If unsure: `{}`",
+                truncate_text_value(fallback, 120)
+            ));
+        }
     }
 
     if let Some(file) = first_result_file(object) {

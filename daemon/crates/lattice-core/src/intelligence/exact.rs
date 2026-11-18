@@ -47,6 +47,11 @@ fn is_doc(node: &GraphNode) -> bool {
         || matches!(node.kind, SymbolKind::Document | SymbolKind::Section)
 }
 
+fn is_doc_path(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx")
+}
+
 fn identifier_shaped(token: &str) -> bool {
     let chars: Vec<char> = token.chars().collect();
     token.len() >= 3
@@ -307,53 +312,129 @@ pub fn exact_matches(graph: &CodeGraph, query: &str) -> Vec<ExactHit> {
     hits
 }
 
-/// [`exact_matches`], then, for literal text no symbol body holds (a module
-/// docstring, a top-level string), the indexed files' source as `read`
-/// returns it. `read` is called only in that case, once per indexed file.
+/// Indexed files above this count are not read whole for the source
+/// fallback; symbol bodies still answer.
+const MAX_SOURCE_SCAN_FILES: usize = 3_000;
+
+fn defines_name(line: &str, name: &str) -> bool {
+    DEFINITION_KEYWORDS.iter().any(|keyword| {
+        let pattern = format!("{keyword}{name}");
+        line.match_indices(pattern.as_str()).any(|(at, _)| {
+            let before_ok = !line[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let after_ok = !line[at + pattern.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            before_ok && after_ok
+        })
+    })
+}
+
+/// [`exact_matches`], then the indexed files' source as `read` returns it,
+/// for what no symbol body holds: definitions inside anonymous callbacks,
+/// module-level code, module docstrings. The source is read only when the
+/// symbol pass found nothing outside tests, and only for repositories of at
+/// most `MAX_SOURCE_SCAN_FILES` indexed files.
+///
+/// `indexed_files` lists every indexed source file: a file with no named
+/// symbol (only anonymous callbacks, or only module-level code) has no graph
+/// node, so the graph alone cannot name it.
 pub fn exact_matches_in_sources(
     graph: &CodeGraph,
     query: &str,
+    indexed_files: &[String],
     read: impl Fn(&str) -> Option<String>,
 ) -> Vec<ExactHit> {
-    let hits = exact_matches(graph, query);
-    if !hits.is_empty() {
+    let mut hits = exact_matches(graph, query);
+    if hits.iter().any(|hit| !is_test_file(&hit.file)) {
         return hits;
     }
-    let Some(text) = requested_text(query) else {
-        return hits;
-    };
     let nodes: Vec<&GraphNode> = graph
         .all_nodes()
         .into_iter()
         .filter(|n| !is_doc(n))
         .collect();
-    let files: std::collections::BTreeSet<&str> = nodes.iter().map(|n| n.file.as_str()).collect();
-    let mut hits = Vec::new();
-    let mut matched_files = 0;
-    for file in files {
+    let files: std::collections::BTreeSet<&str> = nodes
+        .iter()
+        .map(|n| n.file.as_str())
+        .chain(indexed_files.iter().map(String::as_str))
+        .filter(|file| !is_doc_path(file))
+        .collect();
+    if files.len() > MAX_SOURCE_SCAN_FILES {
+        return hits;
+    }
+    let names = requested_names(query);
+    let mut texts: Vec<String> = requested_text(query).into_iter().collect();
+    texts.extend(names.iter().filter(|name| identifier_shaped(name)).cloned());
+    if names.is_empty() && texts.is_empty() {
+        return hits;
+    }
+    let enclosing = |file: &str, line: usize| {
+        nodes
+            .iter()
+            .filter(|n| n.file == file && n.line <= line && line <= n.end_line.max(n.line))
+            .min_by_key(|n| n.body.len())
+            .copied()
+    };
+    let seen: HashSet<(String, usize)> = hits
+        .iter()
+        .map(|hit| (hit.file.clone(), hit.line))
+        .collect();
+    let mut definitions = Vec::new();
+    let mut text_hits: Vec<Vec<ExactHit>> = vec![Vec::new(); texts.len()];
+    for file in files.iter().copied().filter(|file| !is_test_file(file)) {
         let Some(source) = read(file) else {
             continue;
         };
-        let Some(offset) = source.find(text.as_str()) else {
-            continue;
-        };
-        matched_files += 1;
-        if matched_files > MAX_TEXT_FILES {
-            return Vec::new();
+        for (index, line_text) in source.lines().enumerate() {
+            let line = index + 1;
+            for name in &names {
+                if defines_name(line_text, name) && !seen.contains(&(file.to_string(), line)) {
+                    let node = enclosing(file, line);
+                    definitions.push(ExactHit {
+                        file: file.to_string(),
+                        line,
+                        symbol: node.map(|n| n.name.clone()),
+                        symbol_kind: node
+                            .map_or_else(String::new, |n| n.kind.short_code().to_string()),
+                        kind: ExactKind::Name,
+                        matched: name.clone(),
+                    });
+                }
+            }
         }
-        let line = 1 + source[..offset].matches('\n').count();
-        let enclosing = nodes
-            .iter()
-            .filter(|n| n.file == file && n.line <= line && line <= n.end_line.max(n.line))
-            .min_by_key(|n| n.body.len());
-        hits.push(ExactHit {
-            file: file.to_string(),
-            line,
-            symbol: enclosing.map(|n| n.name.clone()),
-            symbol_kind: enclosing.map_or_else(String::new, |n| n.kind.short_code().to_string()),
-            kind: ExactKind::Text,
-            matched: text.clone(),
-        });
+        for (slot, text) in texts.iter().enumerate() {
+            if text_hits[slot].iter().any(|hit| hit.file == file) {
+                continue;
+            }
+            if let Some(offset) = source.find(text.as_str()) {
+                let line = 1 + source[..offset].matches('\n').count();
+                let node = enclosing(file, line);
+                text_hits[slot].push(ExactHit {
+                    file: file.to_string(),
+                    line,
+                    symbol: node.map(|n| n.name.clone()),
+                    symbol_kind: node.map_or_else(String::new, |n| n.kind.short_code().to_string()),
+                    kind: ExactKind::Text,
+                    matched: text.clone(),
+                });
+            }
+        }
+    }
+    let definition_files: HashSet<&String> = definitions.iter().map(|hit| &hit.file).collect();
+    if !definitions.is_empty() && definition_files.len() <= MAX_TEXT_FILES {
+        hits.extend(definitions);
+    } else if hits.is_empty() {
+        // First text (the literal, then each name) found in few enough files.
+        if let Some(found) = text_hits
+            .into_iter()
+            .find(|found| !found.is_empty() && found.len() <= MAX_TEXT_FILES)
+        {
+            hits.extend(found);
+        }
     }
     sort_hits(&mut hits);
     hits.truncate(MAX_HITS);

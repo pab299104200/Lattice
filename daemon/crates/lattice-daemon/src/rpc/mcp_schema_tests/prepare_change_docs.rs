@@ -521,6 +521,57 @@ async fn context_answers_exact_lookups_first() {
     }
 }
 
+/// Trust: the answer says how sure it is and why, and when it is not sure it
+/// says what to grep for instead. Every listed code item carries a reason.
+#[tokio::test]
+async fn the_answer_states_its_confidence_and_a_fallback_when_unsure() {
+    let fixture = DocsFixture::with_files(
+        "confidence",
+        &[
+            (
+                "server/mfa/fido2.py",
+                "class Fido2Verifier:\n    def begin_registration(self, upn):\n        return {}\n",
+            ),
+            (
+                "server/utils.py",
+                "def format_timestamp(value):\n    \"\"\"Format a value for the audit log.\"\"\"\n    return str(value)\n",
+            ),
+        ],
+    );
+    let exact = parse_tool_payload(
+        &fixture
+            .call(json!({"task": "where is begin_registration defined", "render": "json"}))
+            .await,
+    );
+    assert_eq!(exact["confidence"]["level"], "exact", "{exact}");
+    assert!(
+        exact["confidence"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("begin_registration"),
+        "{exact}"
+    );
+
+    let vague = parse_tool_payload(
+        &fixture
+            .call(json!({"task": "tidy up how values get written to the audit trail", "render": "json"}))
+            .await,
+    );
+    assert!(vague["confidence"]["level"].is_string(), "{vague}");
+    for item in vague["ranked_pivots"].as_array().into_iter().flatten() {
+        assert!(
+            !item["inclusion_reason"].as_str().unwrap_or("").is_empty(),
+            "every listed item says why: {item}"
+        );
+    }
+
+    let markdown = fixture
+        .call(json!({"task": "where is begin_registration defined"}))
+        .await;
+    let text = markdown["content"][0]["text"].as_str().unwrap_or("");
+    assert!(text.contains("- Confidence: exact"), "{text}");
+}
+
 #[tokio::test]
 async fn default_markdown_render_names_the_governing_doc() {
     let fixture = DocsFixture::new("markdown");
