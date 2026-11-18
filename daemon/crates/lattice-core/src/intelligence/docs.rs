@@ -762,11 +762,20 @@ fn doc_type_prior(file: &str, heading: &str) -> (f64, &'static str) {
     {
         return (0.5, "progress log");
     }
+    let stem = file_name.split('.').next().unwrap_or(file_name);
     if dirs
         .iter()
         .any(|dir| matches!(*dir, "plans" | "plan" | "roadmap"))
+        || matches!(stem, "plans" | "plan" | "roadmap" | "todo")
     {
         return (0.7, "plan");
+    }
+    // A file named for the rules it states is a spec wherever it sits.
+    if ["rules", "requirements", "invariants", "spec"]
+        .iter()
+        .any(|word| stem.split(['-', '_']).any(|part| part == *word))
+    {
+        return (1.25, "spec");
     }
     if dirs.iter().any(|dir| {
         matches!(
@@ -782,6 +791,16 @@ fn doc_type_prior(file: &str, heading: &str) -> (f64, &'static str) {
         )
     }) {
         return (1.25, "spec");
+    }
+    // User instructions: how to operate the product, not the rules a change
+    // must respect.
+    if dirs.iter().any(|dir| {
+        matches!(
+            *dir,
+            "manual" | "manuals" | "user-guide" | "user-guides" | "how-to" | "howto" | "tutorials"
+        )
+    }) {
+        return (0.8, "manual");
     }
     (1.0, "")
 }

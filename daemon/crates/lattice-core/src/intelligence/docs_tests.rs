@@ -485,3 +485,40 @@ fn project_docs_outrank_translations_generated_pages_and_markdown_beside_code() 
         Some("docs/ja/models.md")
     );
 }
+
+/// agents-py and sox dev sets: a root `PLANS.md` (how to write plans) took
+/// doc slots on long prompts; sox's `docs/manual/` how-to pages outranked the
+/// functional spec and `docs/rules-catalogue.md`, which state the rules a
+/// change must respect. A plan file is a plan wherever it sits, a manual is
+/// user instructions, and a file named for rules or requirements is a spec.
+#[test]
+fn rule_documents_outrank_manuals_and_plan_files() {
+    let section = |title: &str| {
+        format!("# {title}\n\n## Risk acceptance\n\nA risk acceptance lasts at most 90 days and needs a reviewer other than the owner. Accepted risks are re-graded when they expire.\n")
+    };
+    let mut builder = GraphBuilder::new();
+    builder.add_file(parse_file("PLANS.md", &section("Plans")).unwrap());
+    builder
+        .add_file(parse_file("docs/manual/exceptions.md", &section("Exceptions manual")).unwrap());
+    builder.add_file(parse_file("docs/rules-catalogue.md", &section("Rules catalogue")).unwrap());
+    builder.add_file(parse_file("docs/overview.md", &section("Overview")).unwrap());
+    let graph = builder.build();
+    let report = get_docs_capsule(
+        &graph,
+        "let owners accept a risk for a year instead of 90 days",
+        &[],
+        &[],
+        8,
+    );
+    let order: Vec<&str> = report.docs.iter().map(|doc| doc.file.as_str()).collect();
+    let rank = |file: &str| order.iter().position(|f| *f == file).unwrap_or(usize::MAX);
+    assert_eq!(order.first(), Some(&"docs/rules-catalogue.md"), "{order:?}");
+    assert!(
+        rank("docs/overview.md") < rank("docs/manual/exceptions.md"),
+        "{order:?}"
+    );
+    assert!(
+        rank("docs/manual/exceptions.md") < rank("PLANS.md"),
+        "{order:?}"
+    );
+}
