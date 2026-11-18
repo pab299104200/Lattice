@@ -262,3 +262,40 @@ fn a_slash_in_prose_is_not_a_route() {
         );
     }
 }
+
+/// agents-py a14: `retry_policies` is defined in the library and used by an
+/// example; hits sorted by path put `examples/basic/retry.py` first. Example
+/// and test code supports the change; the library is what changes.
+#[test]
+fn library_definitions_lead_example_and_test_definitions() {
+    let library = "def retry_policies():\n    return []\n";
+    let example = "def retry_policies():\n    return ['example']\n";
+    let integration = "def retry_policies():\n    return ['it']\n";
+    let mut builder = GraphBuilder::new();
+    builder.add_file(parse_file("examples/basic/retry.py", example).unwrap());
+    builder.add_file(parse_file("integration_tests/openai/retry_checks.py", integration).unwrap());
+    builder.add_file(parse_file("src/agents/retry.py", library).unwrap());
+    let graph = builder.build();
+    let hits = exact_matches(&graph, "add a retry_policies helper");
+    assert_eq!(
+        hits.first().map(|hit| hit.file.as_str()),
+        Some("src/agents/retry.py"),
+        "{hits:?}"
+    );
+    assert!(super::agent::is_supporting_code("examples/basic/retry.py"));
+    assert!(super::agent::is_supporting_code(
+        "integration_tests/openai/retry_checks.py"
+    ));
+    assert!(super::agent::is_supporting_code(
+        "frontend/e2e/workflow-support.ts"
+    ));
+    assert!(super::agent::is_supporting_code("server/tests/test_api.py"));
+    assert!(super::agent::is_supporting_code("pkg/test_widgets.py"));
+    assert!(!super::agent::is_supporting_code("src/agents/retry.py"));
+    assert!(!super::agent::is_supporting_code(
+        "frontend/src/pages/UsersPage.tsx"
+    ));
+    assert!(!super::agent::is_supporting_code(
+        "backend/src/soap/api/admin_ledger.py"
+    ));
+}

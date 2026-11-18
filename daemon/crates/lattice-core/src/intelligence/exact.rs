@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use super::agent::is_test_file;
+use super::agent::{is_supporting_code, is_test_file};
 use crate::graph::{CodeGraph, GraphNode};
 use crate::symbols::{Language, SymbolKind};
 
@@ -229,9 +229,10 @@ fn name_matches(node: &GraphNode, name: &str) -> bool {
 }
 
 fn sort_hits(hits: &mut [ExactHit]) {
+    // Library code before the tests and examples that use it.
     hits.sort_by(|a, b| {
-        is_test_file(&a.file)
-            .cmp(&is_test_file(&b.file))
+        is_supporting_code(&a.file)
+            .cmp(&is_supporting_code(&b.file))
             .then_with(|| a.file.cmp(&b.file))
             .then_with(|| a.line.cmp(&b.line))
     });

@@ -428,3 +428,60 @@ The agent sends a `push` and reads the `status`, then calls `require_client_cert
         "bare prose words must not link to constants, got {related:?}"
     );
 }
+
+/// agents-py and sox dev sets: the doc slots went to translated copies
+/// (`docs/ja/`, `docs/ko/`, `docs/zh/` keep English code words and anchors),
+/// to generated API pages (`docs/ref/` holding `::: module` directives), to
+/// Markdown that lives with code (prompt templates under `src/`, example
+/// READMEs), and the governing doc came after them. The project's own
+/// documentation must lead; the others still appear when nothing else matches.
+#[test]
+fn project_docs_outrank_translations_generated_pages_and_markdown_beside_code() {
+    let guide = "# Models\n\n## Retry settings\n\nThe runner owns retries for model calls. A policy decides which provider errors are retried, the backoff between tries grows each time, and max attempts bounds the total. Settings on an agent merge with the run settings field by field, so an agent that only changes the count keeps the run policy and backoff.\n";
+    let translated = "# モデル\n\n## リトライ policy backoff {#retry-policy-backoff}\n\nretry policy backoff max attempts\n";
+    let generated = "# `Retry policy`\n\n::: agents.retry\n    backoff max attempts\n";
+    let prompt = "# Retry policy backoff\n\nWait before max attempts.\n";
+    let example = "# Retry policy example\n\nShows backoff and max attempts.\n";
+    let mut builder = GraphBuilder::new();
+    builder.add_file(parse_file("docs/models.md", guide).unwrap());
+    builder.add_file(parse_file("docs/ja/models.md", translated).unwrap());
+    builder.add_file(parse_file("docs/ref/retry.md", generated).unwrap());
+    builder.add_file(parse_file("src/agents/prompts/retry.md", prompt).unwrap());
+    builder.add_file(parse_file("examples/retry/README.md", example).unwrap());
+    let graph = builder.build();
+
+    let report = get_docs_capsule(
+        &graph,
+        "change the retry policy backoff and max attempts",
+        &[],
+        &[],
+        5,
+    );
+    let order: Vec<String> = report
+        .docs
+        .iter()
+        .map(|doc| format!("{}#{}", doc.file, doc.symbol))
+        .collect();
+    assert_eq!(
+        report.docs.first().map(|doc| doc.file.as_str()),
+        Some("docs/models.md"),
+        "{order:?}"
+    );
+    let translated_at = report
+        .docs
+        .iter()
+        .position(|doc| doc.file == "docs/ja/models.md")
+        .unwrap_or(usize::MAX);
+    assert!(translated_at > 1, "the copy trails the original: {order:?}");
+
+    // A translation with no original is the only copy, and is not demoted.
+    let mut builder = GraphBuilder::new();
+    builder.add_file(parse_file("docs/ja/models.md", translated).unwrap());
+    builder.add_file(parse_file("src/agents/prompts/retry.md", prompt).unwrap());
+    let graph = builder.build();
+    let report = get_docs_capsule(&graph, "retry policy backoff max attempts", &[], &[], 5);
+    assert_eq!(
+        report.docs.first().map(|doc| doc.file.as_str()),
+        Some("docs/ja/models.md")
+    );
+}

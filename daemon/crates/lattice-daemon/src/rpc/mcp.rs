@@ -4068,6 +4068,7 @@ impl McpHandler {
                     .map(|file| file.file.clone())
                     .collect();
                 fuse_bundle_with_text_ranking(&mut bundle, &text_ranked);
+                put_change_targets_first(&mut bundle);
                 // An exact symbol name or verbatim text in the request is the
                 // answer grep would give; it leads, at grep's line.
                 let exact = lattice_core::intelligence::exact_matches_in_sources(
@@ -12421,6 +12422,22 @@ fn fuse_bundle_with_text_ranking(
     });
 }
 
+/// Put the files a change request edits ahead of the tests and examples that
+/// support them, keeping each group's order and the primary list's length.
+fn put_change_targets_first(bundle: &mut lattice_core::intelligence::TaskBundle) {
+    use lattice_core::intelligence::is_supporting_code;
+    let primary_len = bundle.primary_files.len();
+    let mut files = std::mem::take(&mut bundle.primary_files);
+    files.append(&mut bundle.secondary_files);
+    // Stable: `false` (a change target) sorts before `true`.
+    files.sort_by_key(|file| is_supporting_code(&file.file));
+    bundle.secondary_files = files.split_off(primary_len.min(files.len()));
+    bundle.primary_files = files;
+    bundle
+        .symbols
+        .sort_by_key(|symbol| is_supporting_code(&symbol.file));
+}
+
 /// Move exact hits to the front of the bundle's symbols and files, in order,
 /// adding any the ranking did not reach. Each carries evidence naming how it
 /// matched, so an agent can see why it leads.
@@ -15972,6 +15989,83 @@ mod tests {
                 "{level}"
             );
         }
+    }
+
+    /// agents-py and sox dev sets: examples (`examples/tools/computer_use.py`),
+    /// integration tests and test support files filled the code slots ahead
+    /// of the library file the request changes. They stay in the answer,
+    /// after the code they support, in the order the ranking gave them.
+    #[test]
+    fn change_targets_lead_test_and_example_code() {
+        let file = |name: &str| FileRecommendation {
+            file: name.to_string(),
+            score: 1.0,
+            confidence_band: "medium".to_string(),
+            evidence: Vec::new(),
+            reasons: Vec::new(),
+        };
+        let symbol = |file: &str| lattice_core::intelligence::SymbolRecommendation {
+            symbol: "f".to_string(),
+            symbol_handle: None,
+            kind: "fn".to_string(),
+            file: file.to_string(),
+            line: 1,
+            role: "pivot".to_string(),
+            score: 1.0,
+            confidence_band: "medium".to_string(),
+            evidence: Vec::new(),
+        };
+        let mut bundle = TaskBundle {
+            query: String::new(),
+            intent: QueryIntent::FixBug,
+            overview: String::new(),
+            suggested_expand: None,
+            primary_files: vec![
+                file("examples/tools/computer_use.py"),
+                file("integration_tests/openai/test_sessions.py"),
+                file("src/agents/run.py"),
+            ],
+            secondary_files: vec![file("tests/utils/hitl.py"), file("src/agents/retry.py")],
+            symbols: vec![
+                symbol("examples/tools/computer_use.py"),
+                symbol("src/agents/run.py"),
+            ],
+            tests: Vec::new(),
+            test_gaps: Vec::new(),
+            matched_rules: Vec::new(),
+            memories: Vec::new(),
+            memory_highlights: Vec::new(),
+            risks: Vec::new(),
+            rationale: Vec::new(),
+            stats: None,
+        };
+        super::put_change_targets_first(&mut bundle);
+        let primary: Vec<&str> = bundle
+            .primary_files
+            .iter()
+            .map(|f| f.file.as_str())
+            .collect();
+        let secondary: Vec<&str> = bundle
+            .secondary_files
+            .iter()
+            .map(|f| f.file.as_str())
+            .collect();
+        assert_eq!(
+            primary,
+            [
+                "src/agents/run.py",
+                "src/agents/retry.py",
+                "examples/tools/computer_use.py"
+            ]
+        );
+        assert_eq!(
+            secondary,
+            [
+                "integration_tests/openai/test_sessions.py",
+                "tests/utils/hitl.py"
+            ]
+        );
+        assert_eq!(bundle.symbols[0].file, "src/agents/run.py");
     }
 
     /// Eagle case 5 ("allow unknown users through when the identity store is

@@ -193,9 +193,10 @@ pub fn get_docs_capsule(
         (terms.iter().map(|t| t.body_len).sum::<usize>() as f64 / terms.len() as f64).max(1.0)
     };
 
+    let doc_files: HashSet<&str> = doc_nodes.iter().map(|node| node.file.as_str()).collect();
     let mut scored = Vec::new();
     for (node, node_terms) in doc_nodes.iter().zip(&terms) {
-        let (score, reasons) = score_doc_node(
+        let (mut score, mut reasons) = score_doc_node(
             graph,
             node,
             node_terms,
@@ -204,6 +205,11 @@ pub fn get_docs_capsule(
             &anchor_files,
             &anchor_symbols,
         );
+        let (prior, why) = doc_location_prior(&node.file, &node.body, &doc_files);
+        if score > 0.0 && prior != 1.0 {
+            score *= prior;
+            reasons.push(format!("{why} (x{prior})"));
+        }
         if score <= 0.0 {
             continue;
         }
@@ -776,6 +782,66 @@ fn doc_type_prior(file: &str, heading: &str) -> (f64, &'static str) {
         )
     }) {
         return (1.25, "spec");
+    }
+    (1.0, "")
+}
+
+/// Path segments naming a translation (`docs/ja/`, `docs/zh-cn/`).
+const LOCALE_SEGMENTS: &[&str] = &[
+    "ar", "bn", "cs", "de", "es", "fa", "fr", "he", "hi", "id", "it", "ja", "ko", "nl", "pl", "pt",
+    "pt-br", "ru", "sv", "th", "tr", "uk", "vi", "zh", "zh-cn", "zh-hans", "zh-hant", "zh-tw",
+];
+
+/// Directories whose Markdown sits beside code rather than documenting the
+/// project: prompt templates, example READMEs, test fixtures, vendored code.
+const BESIDE_CODE_SEGMENTS: &[&str] = &[
+    "src",
+    "lib",
+    "examples",
+    "example",
+    "samples",
+    "sample",
+    "tests",
+    "test",
+    "node_modules",
+    "vendor",
+    "third_party",
+];
+
+/// Ranking prior from where a doc sits relative to the project's own
+/// documentation. A translated copy of a doc that exists in the original
+/// language, a generated API page (mkdocstrings `::: module` directives), and
+/// Markdown living beside code all match a request's words without being
+/// the doc that governs it. They are demoted, not removed: when nothing else
+/// matches they still answer.
+fn doc_location_prior(file: &str, body: &str, doc_files: &HashSet<&str>) -> (f64, &'static str) {
+    let lower = file.to_ascii_lowercase().replace('\\', "/");
+    let segments: Vec<&str> = lower.split('/').collect();
+    let dirs = &segments[..segments.len().saturating_sub(1)];
+    for (index, dir) in dirs.iter().enumerate() {
+        if LOCALE_SEGMENTS.contains(dir) {
+            let original: Vec<&str> = file
+                .split('/')
+                .enumerate()
+                .filter(|(at, _)| *at != index)
+                .map(|(_, part)| part)
+                .collect();
+            if doc_files.contains(original.join("/").as_str()) {
+                return (0.25, "translated copy");
+            }
+        }
+    }
+    if body
+        .lines()
+        .any(|line| line.trim_start().starts_with(":::"))
+    {
+        return (0.3, "generated reference page");
+    }
+    let in_docs_tree = dirs
+        .iter()
+        .any(|dir| matches!(*dir, "docs" | "doc" | "documentation"));
+    if !in_docs_tree && dirs.iter().any(|dir| BESIDE_CODE_SEGMENTS.contains(dir)) {
+        return (0.4, "Markdown beside code");
     }
     (1.0, "")
 }
