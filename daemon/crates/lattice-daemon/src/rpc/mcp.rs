@@ -3786,6 +3786,14 @@ impl McpHandler {
                         deadline,
                     )
                 };
+                let mut capsule = capsule;
+                let exact =
+                    lattice_core::intelligence::exact_matches_in_sources(
+                        engine.graph(),
+                        &query_owned,
+                        workspace_source_reader(std::path::Path::new(&workspace_root)),
+                    );
+                pin_exact_hits_in_capsule(&mut capsule, &exact);
                 let request = workflow_v2::WorkflowRequest {
                     input: query_owned,
                     entry_files: Vec::new(),
@@ -3960,6 +3968,7 @@ impl McpHandler {
         let entry_symbols_for_bundle = entry_symbols.clone();
         let mut capsule_for_bundle = capsule.clone();
         let query_for_docs = query.to_string();
+        let exact_root = self.workspace_root.clone();
         let git_intelligence = self.git_intelligence_snapshot();
         let published_health = self.published_health_facts();
         let (bundle, delivery_mode, mode_reason, health_presentation, docs_report) = match self
@@ -4023,6 +4032,14 @@ impl McpHandler {
                 let text_ranked: Vec<&str> =
                     text_hits.iter().map(|hit| hit.file.as_str()).collect();
                 fuse_bundle_with_text_ranking(&mut bundle, &text_ranked);
+                // An exact symbol name or verbatim text in the request is the
+                // answer grep would give; it leads, at grep's line.
+                let exact = lattice_core::intelligence::exact_matches_in_sources(
+                    engine.graph(),
+                    &query_for_docs,
+                    workspace_source_reader(&exact_root),
+                );
+                pin_exact_hits(&mut bundle, &exact);
                 // Scored inside the job: the index borrows the graph snapshot
                 // this closure owns, and only the rendered section escapes.
                 let health_presentation =
@@ -6924,26 +6941,56 @@ impl McpHandler {
                 .then_with(|| left.line.cmp(&right.line))
         });
 
-        let results: Vec<Value> = matches
-            .into_iter()
-            .take(limit)
-            .map(|(n, _, match_reason)| {
-                let mut obj = json!({
-                    "symbol": n.name,
-                    "file": n.file,
-                    "line": n.line,
-                    "kind": n.kind.short_code(),
-                    "match_reason": match_reason,
-                });
-                if detail == "full" {
-                    if let Some(m) = obj.as_object_mut() {
-                        m.insert("exported".to_string(), json!(n.is_exported));
-                        m.insert("signature".to_string(), json!(n.signature));
-                    }
-                }
-                obj
+        // Exact hits lead, as grep would answer them: the definition of a
+        // named symbol, or the line holding verbatim text.
+        let exact = lattice_core::intelligence::exact_matches_in_sources(
+            engine.graph(),
+            pattern,
+            workspace_source_reader(&self.workspace_root),
+        );
+        let mut results: Vec<Value> = exact
+            .iter()
+            .map(|hit| {
+                json!({
+                    "symbol": hit.symbol,
+                    "file": hit.file,
+                    "line": hit.line,
+                    "kind": hit.symbol_kind,
+                    "match_reason": match hit.kind {
+                        lattice_core::intelligence::ExactKind::Name => "exact_name",
+                        lattice_core::intelligence::ExactKind::Text => "exact_text",
+                    },
+                })
             })
             .collect();
+        let exact_locations: std::collections::HashSet<(String, usize)> = exact
+            .iter()
+            .map(|hit| (hit.file.clone(), hit.line))
+            .collect();
+        matches.retain(|(node, _, _)| !exact_locations.contains(&(node.file.clone(), node.line)));
+        let remaining = limit.saturating_sub(results.len());
+        results.extend(
+            matches
+                .into_iter()
+                .take(remaining)
+                .map(|(n, _, match_reason)| {
+                    let mut obj = json!({
+                        "symbol": n.name,
+                        "file": n.file,
+                        "line": n.line,
+                        "kind": n.kind.short_code(),
+                        "match_reason": match_reason,
+                    });
+                    if detail == "full" {
+                        if let Some(m) = obj.as_object_mut() {
+                            m.insert("exported".to_string(), json!(n.is_exported));
+                            m.insert("signature".to_string(), json!(n.signature));
+                        }
+                    }
+                    obj
+                }),
+        );
+        results.truncate(limit);
 
         Ok(wrap_tool_result(json!({
             "pattern": pattern,
@@ -12307,6 +12354,141 @@ fn fuse_bundle_with_text_ranking(
             .partial_cmp(&score_of(&a.file))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
+}
+
+/// Move exact hits to the front of the bundle's symbols and files, in order,
+/// adding any the ranking did not reach. Each carries evidence naming how it
+/// matched, so an agent can see why it leads.
+fn pin_exact_hits(
+    bundle: &mut lattice_core::intelligence::TaskBundle,
+    hits: &[lattice_core::intelligence::ExactHit],
+) {
+    use lattice_core::intelligence::{ExactKind, FileRecommendation, SymbolRecommendation};
+    if hits.is_empty() {
+        return;
+    }
+    let mut pinned_symbols = Vec::with_capacity(hits.len());
+    let mut pinned_files: Vec<FileRecommendation> = Vec::new();
+    for hit in hits {
+        let evidence = match hit.kind {
+            ExactKind::Name => format!("exact name match `{}`", hit.matched),
+            ExactKind::Text => format!("contains the exact text at line {}", hit.line),
+        };
+        let existing = bundle.symbols.iter().position(|symbol| {
+            symbol.file == hit.file && Some(symbol.symbol.as_str()) == hit.symbol.as_deref()
+        });
+        let mut symbol = match existing {
+            Some(index) => bundle.symbols.remove(index),
+            None => SymbolRecommendation {
+                symbol: hit.symbol.clone().unwrap_or_else(|| hit.file.clone()),
+                symbol_handle: None,
+                kind: hit.symbol_kind.clone(),
+                file: hit.file.clone(),
+                line: hit.line,
+                role: "exact".to_string(),
+                score: 0.0,
+                confidence_band: "high".to_string(),
+                evidence: Vec::new(),
+            },
+        };
+        symbol.line = hit.line;
+        symbol.confidence_band = "high".to_string();
+        symbol.evidence.retain(|item| !item.starts_with("exact "));
+        symbol.evidence.insert(0, evidence.clone());
+        pinned_symbols.push(symbol);
+
+        if pinned_files.iter().any(|file| file.file == hit.file) {
+            continue;
+        }
+        let from_primary = bundle
+            .primary_files
+            .iter()
+            .position(|file| file.file == hit.file);
+        let from_secondary = bundle
+            .secondary_files
+            .iter()
+            .position(|file| file.file == hit.file);
+        let mut file = match (from_primary, from_secondary) {
+            (Some(index), _) => bundle.primary_files.remove(index),
+            (None, Some(index)) => bundle.secondary_files.remove(index),
+            (None, None) => FileRecommendation {
+                file: hit.file.clone(),
+                score: 0.0,
+                confidence_band: "high".to_string(),
+                evidence: Vec::new(),
+                reasons: Vec::new(),
+            },
+        };
+        file.confidence_band = "high".to_string();
+        file.reasons.retain(|reason| !reason.starts_with("exact "));
+        file.reasons.insert(0, evidence);
+        pinned_files.push(file);
+    }
+    pinned_symbols.append(&mut bundle.symbols);
+    bundle.symbols = pinned_symbols;
+    pinned_files.append(&mut bundle.primary_files);
+    bundle.primary_files = pinned_files;
+}
+
+/// Largest indexed file read whole for an exact-text lookup.
+const EXACT_SOURCE_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Reads an indexed file's source for exact-text lookups of text that no
+/// symbol body holds. Paths are the graph's workspace-relative paths.
+fn workspace_source_reader(root: &Path) -> impl Fn(&str) -> Option<String> + '_ {
+    move |file: &str| {
+        let path = root.join(file);
+        let metadata = std::fs::metadata(&path).ok()?;
+        if !metadata.is_file() || metadata.len() > EXACT_SOURCE_MAX_BYTES {
+            return None;
+        }
+        std::fs::read_to_string(path).ok()
+    }
+}
+
+/// Put exact hits at the front of a context capsule's pivots, at grep's line,
+/// replacing the same symbol where the ranking already found it.
+fn pin_exact_hits_in_capsule(
+    capsule: &mut lattice_core::query::ContextCapsule,
+    hits: &[lattice_core::intelligence::ExactHit],
+) {
+    use lattice_core::intelligence::ExactKind;
+    if hits.is_empty() {
+        return;
+    }
+    let top = capsule
+        .pivots
+        .iter()
+        .map(|pivot| pivot.score)
+        .fold(1.0_f64, f64::max);
+    let mut pinned = Vec::with_capacity(hits.len());
+    for (rank, hit) in hits.iter().enumerate() {
+        let symbol = hit.symbol.clone().unwrap_or_else(|| hit.file.clone());
+        let existing = capsule
+            .pivots
+            .iter()
+            .position(|pivot| pivot.file == hit.file && pivot.symbol == symbol);
+        let source = existing
+            .map(|index| capsule.pivots.remove(index).source)
+            .unwrap_or_default();
+        capsule
+            .context
+            .retain(|node| !(node.file == hit.file && node.symbol == symbol));
+        pinned.push(lattice_core::query::PivotNode {
+            symbol,
+            kind: hit.symbol_kind.clone(),
+            file: hit.file.clone(),
+            line: hit.line,
+            source,
+            score: top + 1.0 - rank as f64 * 0.01,
+            reason: match hit.kind {
+                ExactKind::Name => format!("exact name match `{}`", hit.matched),
+                ExactKind::Text => format!("contains the exact text at line {}", hit.line),
+            },
+        });
+    }
+    pinned.append(&mut capsule.pivots);
+    capsule.pivots = pinned;
 }
 
 /// The usual reciprocal-rank-fusion constant.

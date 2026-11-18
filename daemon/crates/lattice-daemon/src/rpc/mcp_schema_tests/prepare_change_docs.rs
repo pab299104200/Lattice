@@ -124,10 +124,14 @@ impl DocsFixture {
     }
 
     async fn call(&self, arguments: Value) -> Value {
+        self.call_tool("prepare_change", arguments).await
+    }
+
+    async fn call_tool(&self, tool: &str, arguments: Value) -> Value {
         self.handler
-            .handle("tools/call", call_args("prepare_change", arguments))
+            .handle("tools/call", call_args(tool, arguments))
             .await
-            .unwrap_or_else(|error| panic!("prepare_change failed: {error:?}"))
+            .unwrap_or_else(|error| panic!("{tool} failed: {error:?}"))
     }
 }
 
@@ -406,6 +410,115 @@ async fn the_first_graph_wait_is_bounded() {
     assert_eq!(payload["partial_reason"], "index_unavailable", "{payload}");
     assert!(started.elapsed() >= std::time::Duration::from_millis(200));
     assert!(started.elapsed() < std::time::Duration::from_secs(3));
+}
+
+/// Eagle "small lookups": an exact symbol name or verbatim text in the
+/// request is answered first, at the line grep would report, with evidence
+/// saying it matched exactly.
+#[tokio::test]
+async fn exact_names_and_text_are_answered_first_at_the_right_line() {
+    let fixture = DocsFixture::with_files(
+        "exact",
+        &[
+            (
+                "server/mfa/fido2.py",
+                "class Fido2Verifier:\n    def begin_registration(self, upn):\n        return {}\n\n    def verify(self, assertion):\n        raise ValueError(\"failed to send push (fail closed)\")\n",
+            ),
+            (
+                "web/app.js",
+                "function beginRegistrationFlow() {\n  return fetch('/register/begin');\n}\nfunction registerKey() { return beginRegistrationFlow(); }\n",
+            ),
+            (
+                "server/mfa/push.py",
+                "def send_push(user):\n    \"\"\"Send the push; fail closed when it cannot be sent.\"\"\"\n    return None\n",
+            ),
+        ],
+    );
+    for (task, file, line, evidence) in [
+        (
+            "where is begin_registration defined",
+            "server/mfa/fido2.py",
+            2,
+            "exact name",
+        ),
+        (
+            "failed to send push (fail closed)",
+            "server/mfa/fido2.py",
+            6,
+            "exact text",
+        ),
+    ] {
+        let payload =
+            parse_tool_payload(&fixture.call(json!({"task": task, "render": "json"})).await);
+        let first = &payload["ranked_pivots"][0];
+        assert_eq!(first["file"], file, "{task}: {payload}");
+        assert_eq!(first["line"], line, "{task}: {payload}");
+        assert!(
+            first["inclusion_reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains(evidence),
+            "{task}: the agent can see it matched exactly: {payload}"
+        );
+    }
+}
+
+/// `search` matched the whole request against symbol names only, so "where
+/// is X defined" and pasted literals found nothing (0 of 34 such Eagle dev
+/// lookups).
+#[tokio::test]
+async fn search_answers_definition_questions_and_literals_like_grep() {
+    let fixture = DocsFixture::with_files(
+        "exact-search",
+        &[(
+            "server/mfa/fido2.py",
+            "class Fido2Verifier:\n    def begin_registration(self, upn):\n        return {}\n\n    def verify(self, assertion):\n        raise ValueError(\"failed to send push (fail closed)\")\n",
+        )],
+    );
+    for (query, line, reason) in [
+        ("where is begin_registration defined", 2, "exact_name"),
+        ("failed to send push (fail closed)", 6, "exact_text"),
+    ] {
+        let payload = parse_tool_payload(
+            &fixture
+                .call_tool("search", json!({"query": query, "render": "json"}))
+                .await,
+        );
+        let first = &payload["results"][0];
+        assert_eq!(first["file"], "server/mfa/fido2.py", "{query}: {payload}");
+        assert_eq!(first["line"], line, "{query}: {payload}");
+        assert_eq!(first["match_reason"], reason, "{query}: {payload}");
+    }
+}
+
+#[tokio::test]
+async fn context_answers_exact_lookups_first() {
+    let fixture = DocsFixture::with_files(
+        "exact-context",
+        &[
+            (
+                "server/mfa/fido2.py",
+                "class Fido2Verifier:\n    def begin_registration(self, upn):\n        return {}\n\n    def verify(self, assertion):\n        raise ValueError(\"failed to send push (fail closed)\")\n",
+            ),
+            (
+                "web/app.js",
+                "function beginRegistrationFlow() {\n  return fetch('/register/begin');\n}\n",
+            ),
+        ],
+    );
+    for (query, line) in [
+        ("where is begin_registration defined", 2),
+        ("failed to send push (fail closed)", 6),
+    ] {
+        let payload = parse_tool_payload(
+            &fixture
+                .call_tool("context", json!({"query": query, "render": "json"}))
+                .await,
+        );
+        let first = &payload["ranked_pivots"][0];
+        assert_eq!(first["file"], "server/mfa/fido2.py", "{query}: {payload}");
+        assert_eq!(first["line"], line, "{query}: {payload}");
+    }
 }
 
 #[tokio::test]
