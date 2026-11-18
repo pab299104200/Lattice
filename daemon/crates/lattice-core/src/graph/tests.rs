@@ -663,3 +663,46 @@ fn the_graph_does_not_depend_on_the_order_files_arrive_in() {
     let reversed = describe(&build(&[3, 2, 1, 0]));
     assert_eq!(forward, reversed);
 }
+
+/// agents-py: building the same 1,560 files gave a different edge list on
+/// every run. A Markdown link by bare name (`[x](index)`) matched the first
+/// file with that stem in hash-map order; agents-py has `index.md` under
+/// docs/, docs/ja/, docs/ko/ and docs/zh/. The nearest file must win, every
+/// time.
+#[test]
+fn a_link_by_bare_name_resolves_to_the_nearest_file_every_time() {
+    use crate::graph::builder::GraphBuilder;
+    use crate::parser::parse_file;
+    let index = "# Index\n\nOverview.\n";
+    let guide = "# Guide\n\nSee [the index](index) first.\n";
+    for _ in 0..20 {
+        let mut builder = GraphBuilder::new();
+        for dir in ["docs", "docs/ja", "docs/ko", "docs/zh"] {
+            builder.add_file(parse_file(&format!("{dir}/index.md"), index).unwrap());
+        }
+        builder.add_file(parse_file("docs/ko/sessions/guide.md", guide).unwrap());
+        builder.add_file(parse_file("docs/sessions/guide.md", guide).unwrap());
+        let graph = builder.build();
+        let mut links: Vec<(String, String)> = graph
+            .all_edges()
+            .iter()
+            .filter(|(_, _, kind)| *kind == EdgeKind::LinksTo)
+            .map(|(from, to, _)| (from.file.clone(), to.file.clone()))
+            .collect();
+        links.sort();
+        links.dedup();
+        assert_eq!(
+            links,
+            vec![
+                (
+                    "docs/ko/sessions/guide.md".to_string(),
+                    "docs/ko/index.md".to_string()
+                ),
+                (
+                    "docs/sessions/guide.md".to_string(),
+                    "docs/index.md".to_string()
+                ),
+            ]
+        );
+    }
+}

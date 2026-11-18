@@ -309,19 +309,37 @@ fn resolve_markdown_target_path(
         .unwrap_or(trimmed);
     let target_name_lower = target_name.to_lowercase();
 
-    file_lookup.keys().find_map(|candidate| {
-        let stem = candidate
-            .rsplit('/')
-            .next()
-            .unwrap_or(candidate)
-            .trim_end_matches(".md")
-            .to_lowercase();
-        if stem == target_name_lower {
-            Some(candidate.clone())
-        } else {
-            None
-        }
-    })
+    // Several files can share the stem (`docs/index.md`, `docs/ja/index.md`).
+    // The nearest one wins: the most leading directories shared with the
+    // linking file, then the shortest path, then path order. Hash-map order
+    // would pick a different file on every build.
+    let from_dirs: Vec<&str> = from_file.split('/').collect();
+    let from_dirs = &from_dirs[..from_dirs.len().saturating_sub(1)];
+    file_lookup
+        .keys()
+        .filter(|candidate| {
+            candidate
+                .rsplit('/')
+                .next()
+                .unwrap_or(candidate)
+                .trim_end_matches(".md")
+                .to_lowercase()
+                == target_name_lower
+        })
+        .min_by(|a, b| {
+            let shared = |candidate: &str| {
+                candidate
+                    .split('/')
+                    .zip(from_dirs.iter())
+                    .take_while(|(part, dir)| part == *dir)
+                    .count()
+            };
+            shared(b)
+                .cmp(&shared(a))
+                .then_with(|| a.len().cmp(&b.len()))
+                .then_with(|| a.cmp(b))
+        })
+        .cloned()
 }
 
 fn find_symbol_in_file_by_kind(
