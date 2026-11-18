@@ -36,7 +36,7 @@ use lattice_core::metrics::{
 /// Longer than the daemon's bounded wait for a workspace load in progress
 /// (`DEFAULT_BOOTSTRAP_WAIT_SECS`), so a query sent during a reload gets its
 /// answer rather than a client-side timeout.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(35);
 const INSTALL_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 const EXPECTED_MCP_TOOL_COUNT: usize = 8;
 
@@ -2619,7 +2619,7 @@ mod tests {
     fn default_cli_timeout_outlasts_the_daemon_load_wait() {
         assert!(
             super::DEFAULT_TIMEOUT
-                > std::time::Duration::from_secs(crate::socket_server::DEFAULT_BOOTSTRAP_WAIT_SECS)
+                > std::time::Duration::from_secs(crate::rpc::mcp::DEFAULT_BOOTSTRAP_WAIT_SECS)
         );
     }
 

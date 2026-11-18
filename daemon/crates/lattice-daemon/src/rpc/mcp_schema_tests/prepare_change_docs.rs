@@ -288,6 +288,126 @@ async fn default_markdown_render_lists_the_working_set_within_its_size_contract(
     assert!(text.len() <= 2_000, "{} bytes:\n{text}", text.len());
 }
 
+struct IndexingFixture {
+    handler: McpHandler,
+    engine: Arc<Mutex<QueryEngine>>,
+    workspace_root: std::path::PathBuf,
+}
+
+impl IndexingFixture {
+    /// A runtime that is published but still building its first graph.
+    fn new(suffix: &str, wait: Option<std::time::Duration>) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let workspace_root =
+            std::env::temp_dir().join(format!("lattice-first-graph-{suffix}-{nanos}"));
+        std::fs::create_dir_all(workspace_root.join(".git")).expect("git directory");
+        std::fs::write(workspace_root.join(".git/HEAD"), "ref: refs/heads/main\n")
+            .expect("git head");
+        let engine = Arc::new(Mutex::new(QueryEngine::new(
+            lattice_core::graph::CodeGraph::new(),
+            None,
+        )));
+        let mut handler = McpHandler::new(
+            Arc::clone(&engine),
+            Arc::new(Mutex::new(Indexer::new(workspace_root.clone()))),
+            Arc::new(Mutex::new(
+                MemoryStore::open_in_memory().expect("memory store"),
+            )),
+            Arc::new(Mutex::new(
+                GraphStore::open_in_memory().expect("graph store"),
+            )),
+            Arc::new(std::sync::OnceLock::new()),
+            None,
+            workspace_root.clone(),
+            workspace_root.join("context_handles.json"),
+            format!("session-{suffix}"),
+            None,
+            vec![workspace_root.clone()],
+            Arc::new(AtomicBool::new(true)),
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
+        if let Some(wait) = wait {
+            handler = handler.with_first_graph_wait(wait);
+        }
+        Self {
+            handler,
+            engine,
+            workspace_root,
+        }
+    }
+}
+
+impl Drop for IndexingFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.workspace_root);
+    }
+}
+
+fn evaluator_graph() -> lattice_core::graph::CodeGraph {
+    let mut builder = GraphBuilder::new();
+    builder.add_file(parse_file("server/policy/evaluator.py", EVALUATOR).expect("parses"));
+    builder.build()
+}
+
+/// Usability: on a workspace's first index (about 22 s on Eagle) every tool
+/// call returned "Indexing is in progress and no eligible published graph is
+/// available yet" at once. A graph-reading call now waits, bounded, for the
+/// first graph to be published.
+#[tokio::test]
+async fn a_tool_call_during_the_first_index_waits_for_the_first_graph() {
+    let fixture = IndexingFixture::new("waits", None);
+    let engine = Arc::clone(&fixture.engine);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        *engine.lock().await = QueryEngine::new(evaluator_graph(), None);
+    });
+    let response = fixture
+        .handler
+        .handle(
+            "tools/call",
+            call_args(
+                "prepare_change",
+                json!({"task": "change evaluate_policy", "render": "json"}),
+            ),
+        )
+        .await
+        .expect("prepare_change");
+    let payload = parse_tool_payload(&response);
+    assert_ne!(payload["partial_reason"], "index_unavailable", "{payload}");
+    assert!(
+        payload["ranked_pivots"]
+            .as_array()
+            .is_some_and(|pivots| pivots.iter().any(|p| p["symbol"] == "evaluate_policy")),
+        "{payload}"
+    );
+}
+
+#[tokio::test]
+async fn the_first_graph_wait_is_bounded() {
+    let fixture = IndexingFixture::new("bounded", Some(std::time::Duration::from_millis(200)));
+    let started = std::time::Instant::now();
+    let response = fixture
+        .handler
+        .handle(
+            "tools/call",
+            call_args(
+                "prepare_change",
+                json!({"task": "change evaluate_policy", "render": "json"}),
+            ),
+        )
+        .await
+        .expect("prepare_change");
+    let payload = parse_tool_payload(&response);
+    assert_eq!(payload["partial_reason"], "index_unavailable", "{payload}");
+    assert!(started.elapsed() >= std::time::Duration::from_millis(200));
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+}
+
 #[tokio::test]
 async fn default_markdown_render_names_the_governing_doc() {
     let fixture = DocsFixture::new("markdown");

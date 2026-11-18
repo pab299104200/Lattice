@@ -16,7 +16,7 @@ use crate::hook_session_route::{
 };
 use crate::lifecycle_log;
 use crate::proxy::daemon_addr;
-use crate::rpc::mcp::McpHandler;
+use crate::rpc::mcp::{McpHandler, DEFAULT_BOOTSTRAP_WAIT_SECS};
 use crate::rpc::protocol::{format_response, parse_request, JsonRpcResponse};
 use crate::rpc::server::RequestHandler;
 use crate::transport::{ClientKind, ConnectionMetadata, ProxyRequest, ServerTransport};
@@ -1444,10 +1444,6 @@ const DEFAULT_CONNECTED_IDLE_SECS: u64 = 600;
 /// reload. One minute is long past a single tool call yet short enough that a
 /// genuinely abandoned workspace still frees its memory promptly.
 const MIN_SHARD_RESIDENCY_SECS: u64 = 60;
-/// A reload after an idle unload takes a few seconds on a typical repository;
-/// a tool call arriving then waits for it rather than returning an empty
-/// answer. Status, initialize and tools/list never wait.
-pub(crate) const DEFAULT_BOOTSTRAP_WAIT_SECS: u64 = 10;
 
 pub(crate) struct GlobalDaemon {
     shards: Mutex<HashMap<String, Arc<ShardEntry>>>,

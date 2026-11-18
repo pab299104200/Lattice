@@ -129,6 +129,9 @@ pub struct McpHandler {
     indexing: Arc<AtomicBool>,
     index_work: Arc<IndexWorkCoordinator>,
     runtime_work: Arc<RuntimeWorkTracker>,
+    /// How long a graph-reading tool call waits for a workspace's first graph
+    /// while it is being indexed (`LATTICE_BOOTSTRAP_WAIT_SECS`).
+    first_graph_wait: std::time::Duration,
     context_cache: Arc<Mutex<ContextHandleCache>>,
     session_metrics: Arc<Mutex<SessionMetrics>>,
     adoption_metrics: Arc<AdoptionMetricsStore>,
@@ -934,6 +937,7 @@ impl McpHandler {
             indexing,
             index_work,
             runtime_work: Arc::new(RuntimeWorkTracker::default()),
+            first_graph_wait: first_graph_wait_from_env(),
             context_cache: Arc::new(Mutex::new(ContextHandleCache::new_with_persistence(
                 context_cache_path,
             ))),
@@ -989,6 +993,12 @@ impl McpHandler {
     ) -> Self {
         self.checkout_id = checkout_id;
         self.parsed_cache = parsed_cache;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_first_graph_wait(mut self, wait: std::time::Duration) -> Self {
+        self.first_graph_wait = wait;
         self
     }
 
@@ -1137,6 +1147,28 @@ impl McpHandler {
             "status": "lexical_fallback",
             "reason": "embedding engine is unavailable; lexical retrieval remains available. Install a compatible ONNX Runtime library beside lattice or set ORT_DYLIB_PATH"
         })
+    }
+
+    /// Wait up to `first_graph_wait` while the workspace is indexing and no
+    /// graph has been published yet. Returns at once otherwise.
+    async fn wait_for_first_graph(&self) {
+        let deadline = Instant::now() + self.first_graph_wait;
+        loop {
+            if !self.is_indexing() {
+                return;
+            }
+            // The indexer may hold the engine lock while it publishes; treat
+            // a busy lock as "not yet" rather than blocking on it.
+            if let Ok(engine) = self.engine.try_lock() {
+                if !workflow_graph_is_empty(engine.graph()) {
+                    return;
+                }
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(FIRST_GRAPH_POLL_INTERVAL).await;
+        }
     }
 
     fn is_indexing(&self) -> bool {
@@ -1789,7 +1821,12 @@ impl McpHandler {
         let span = tracing::info_span!("tool", name = tool_name);
         let tool_called_event = self.capture_tool_called(tool_name, arguments);
         let started = Instant::now();
-
+        // Before the retrieval deadline starts: a call made during the first
+        // index waits, bounded, for the first graph instead of answering
+        // "indexing" at once.
+        if tool_reads_graph(tool_name) {
+            self.wait_for_first_graph().await;
+        }
         let request_control = request_control::RequestControl::retrieval();
         let mut result = request_control::scope(request_control, async {
             match tool_name {
@@ -9829,6 +9866,33 @@ fn attach_indexing_freshness(value: &mut Value, snapshot_id: u64) {
         "freshness_banner".to_string(),
         Value::String("Index refresh is in progress; results use the last published snapshot and may be stale.".to_string()),
     );
+}
+
+/// A reload after an idle unload takes a few seconds; a first index takes
+/// longer (about 20 s on a 2,000-symbol repository). A tool call arriving
+/// then waits for it, up to this bound, rather than returning an empty
+/// answer. Status, initialize and tools/list never wait.
+pub const DEFAULT_BOOTSTRAP_WAIT_SECS: u64 = 30;
+
+/// `LATTICE_BOOTSTRAP_WAIT_SECS`: the same bound the daemon applies to a
+/// workspace load in progress.
+fn first_graph_wait_from_env() -> std::time::Duration {
+    std::env::var("LATTICE_BOOTSTRAP_WAIT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(std::time::Duration::from_secs(DEFAULT_BOOTSTRAP_WAIT_SECS))
+}
+
+const FIRST_GRAPH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Tools that read the code graph. Memory tools and status answer without it.
+fn tool_reads_graph(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "context" | "prepare_change" | "impact" | "diagnose" | "search"
+    )
 }
 
 fn workflow_graph_is_empty(graph: &CodeGraph) -> bool {
