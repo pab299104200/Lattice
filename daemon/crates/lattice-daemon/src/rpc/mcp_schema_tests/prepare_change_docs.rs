@@ -271,6 +271,23 @@ def return_check_result(result):
     );
 }
 
+/// Usability: with default arguments (Markdown) an agent saw only a
+/// truncated overview and the doc pointers; the ranked code locations,
+/// tests and the expansion handle were only in `render: json`.
+#[tokio::test]
+async fn default_markdown_render_lists_the_working_set_within_its_size_contract() {
+    let fixture = DocsFixture::new("markdown-working-set");
+    let response = fixture.call(json!({"task": TASK})).await;
+    let text = response["content"][0]["text"].as_str().unwrap_or("");
+    assert!(text.contains("### Working set"), "got:\n{text}");
+    assert!(
+        text.contains("`server/policy/evaluator.py:2` `evaluate_policy`"),
+        "ranked code locations with line and symbol, got:\n{text}"
+    );
+    assert!(text.contains("ctx-"), "the expansion handle, got:\n{text}");
+    assert!(text.len() <= 2_000, "{} bytes:\n{text}", text.len());
+}
+
 #[tokio::test]
 async fn default_markdown_render_names_the_governing_doc() {
     let fixture = DocsFixture::new("markdown");

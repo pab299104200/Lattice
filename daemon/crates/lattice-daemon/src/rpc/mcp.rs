@@ -20304,11 +20304,104 @@ fn wrap_workflow_tool_result(value: Value, render: WorkflowRenderMode) -> Value 
                     )
                 })
                 .unwrap_or_default();
+            let working_set = markdown_working_set_section(&value)
+                .map(|section| format!("\n\n{section}"))
+                .unwrap_or_default();
             wrap_text_result(format!(
-                "{partial_warning}{freshness_banner}### Summary\n{summary}{memory_section}{delivery_receipts}{delivery_degradation}"
+                "{partial_warning}{freshness_banner}### Summary\n{summary}{working_set}{memory_section}{delivery_receipts}{delivery_degradation}"
             ))
         }
     }
+}
+
+/// Overview length in the default Markdown render; the working set below it
+/// carries the specifics.
+const MARKDOWN_OVERVIEW_CHARS: usize = 240;
+/// Ranked code locations and files listed in the default Markdown render.
+const MARKDOWN_WORKING_SET_PIVOTS: usize = 6;
+const MARKDOWN_WORKING_SET_FILES: usize = 8;
+const MARKDOWN_VERIFICATION_COMMANDS: usize = 2;
+
+/// The working set in the default Markdown render: the ranked code locations
+/// (`file:line` and symbol), further relevant files, how to verify, and the
+/// handle for expanding the rest. Without it an agent using the default render
+/// saw only the overview and had to call again with `render: json`.
+fn markdown_working_set_section(value: &Value) -> Option<String> {
+    let object = value.as_object()?;
+    let text = |item: &serde_json::Map<String, Value>, keys: &[&str]| {
+        object_get(item, keys)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let mut lines = Vec::new();
+    let mut files_listed: Vec<String> = Vec::new();
+    for pivot in object_get(object, &["ranked_pivots"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .take(MARKDOWN_WORKING_SET_PIVOTS)
+    {
+        let Some(file) = text(pivot, &["file", "f"]) else {
+            continue;
+        };
+        let location = match object_get(pivot, &["line", "ln"]).and_then(Value::as_u64) {
+            Some(line) => format!("{file}:{line}"),
+            None => file.clone(),
+        };
+        let line = match text(pivot, &["symbol", "s", "label"]) {
+            Some(symbol) => format!("- `{location}` `{}`", truncate_text_value(&symbol, 60)),
+            None => format!("- `{location}`"),
+        };
+        lines.push(line);
+        if !files_listed.contains(&file) {
+            files_listed.push(file);
+        }
+    }
+    for item in object_get(object, &["relevant_context"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+    {
+        if files_listed.len() >= MARKDOWN_WORKING_SET_FILES {
+            break;
+        }
+        let Some(file) = text(item, &["file", "f"]) else {
+            continue;
+        };
+        if files_listed.contains(&file) {
+            continue;
+        }
+        lines.push(format!("- `{file}`"));
+        files_listed.push(file);
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    for command in object_get(object, &["verification_commands"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .take(MARKDOWN_VERIFICATION_COMMANDS)
+    {
+        lines.push(format!("- Verify: {}", truncate_text_value(command, 100)));
+    }
+    if let Some(handle) = object_get(object, &["context_handle", "h"]).and_then(Value::as_str) {
+        let omitted: u64 = object_get(object, &["omitted_items"])
+            .and_then(Value::as_object)
+            .map(|items| items.values().filter_map(Value::as_u64).sum())
+            .unwrap_or(0);
+        lines.push(if omitted > 0 {
+            format!("- Expand: `{handle}` ({omitted} more items)")
+        } else {
+            format!("- Expand: `{handle}`")
+        });
+    }
+    Some(format!("### Working set\n{}", lines.join("\n")))
 }
 
 fn wrap_text_result(text: String) -> Value {
@@ -20808,7 +20901,10 @@ fn build_tool_result_summary(value: &Value) -> Option<String> {
     }
 
     if let Some(overview) = overview {
-        lines.push(format!("- Overview: {}", overview));
+        lines.push(format!(
+            "- Overview: {}",
+            truncate_text_value(overview, MARKDOWN_OVERVIEW_CHARS)
+        ));
     }
 
     if let Some(file) = first_result_file(object) {
