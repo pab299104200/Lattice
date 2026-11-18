@@ -289,7 +289,7 @@ pub fn compute_file_complexity_facts_with(
         );
     }
 
-    let grammar = match tree_sitter_language(language) {
+    let grammar = match tree_sitter_language(language, file) {
         Some(grammar) => grammar,
         None => {
             return FileComplexityFacts::unavailable(

@@ -882,3 +882,62 @@ fn deeply_nested_input_does_not_overflow_the_stack() {
             .expect("parsing deeply-nested input must not crash the worker thread");
     }
 }
+
+/// Eagle evaluation: `export function AppShell()` in `operator-ui/src/App.tsx`
+/// was missing from the index, so neither search nor prepare_change could
+/// find it while grep did. `.tsx` files were parsed with the plain TypeScript
+/// grammar, which cannot read JSX; declarations around JSX were lost.
+#[test]
+fn tsx_files_are_parsed_with_the_jsx_grammar() {
+    let source = r#"
+import { useState } from "react";
+
+function Header({ title }: { title: string }) {
+  return (
+    <div className="flex h-full">
+      <img
+        src="/brand/logo.png"
+        onError={(e) => {
+          (e.currentTarget as HTMLImageElement).src = '/brand/mark.svg';
+        }}
+      />
+      <h1 className="text-xl">{title}</h1>
+    </div>
+  );
+}
+
+export function AppShell() {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="flex h-full">
+      <Header title="Console" />
+      {open && <span>open</span>}
+    </div>
+  );
+}
+
+export const operator = { name: "admin" };
+
+export function Footer() {
+  return <footer>done</footer>;
+}
+"#;
+    let parsed = parse_file("operator-ui/src/App.tsx", source).expect("tsx parses");
+    let names: Vec<&str> = parsed
+        .symbols
+        .iter()
+        .map(|symbol| symbol.name.as_str())
+        .collect();
+    for expected in ["Header", "AppShell", "operator", "Footer"] {
+        assert!(
+            names.contains(&expected),
+            "{expected} missing from {names:?}"
+        );
+    }
+    let shell = parsed
+        .symbols
+        .iter()
+        .find(|symbol| symbol.name == "AppShell")
+        .expect("AppShell");
+    assert_eq!(shell.line, 18, "definition line");
+}

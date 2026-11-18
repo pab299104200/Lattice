@@ -32,8 +32,14 @@ pub(crate) const MAX_REFERENCE_WALK_DEPTH: usize = 512;
 ///
 /// Single source of truth for grammar selection so fact producers parse with
 /// exactly the grammar the symbol extractor used.
-pub fn tree_sitter_language(language: Language) -> Option<tree_sitter::Language> {
+///
+/// `.tsx` files need the TSX grammar: the plain TypeScript grammar cannot read
+/// JSX, and its error recovery drops the declarations around it.
+pub fn tree_sitter_language(language: Language, file_path: &str) -> Option<tree_sitter::Language> {
     match language {
+        Language::TypeScript if file_path.to_ascii_lowercase().ends_with(".tsx") => {
+            Some(tree_sitter_typescript::LANGUAGE_TSX.into())
+        }
         Language::TypeScript => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
         Language::JavaScript => Some(tree_sitter_javascript::LANGUAGE.into()),
         Language::Python => Some(tree_sitter_python::LANGUAGE.into()),
