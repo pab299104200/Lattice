@@ -3908,6 +3908,10 @@ impl McpHandler {
                 )
             }
         };
+        // A change request must be answered the same way every time it is
+        // asked. The shared query history grows the budget per repeat, so each
+        // request starts from an empty one.
+        let engine = engine.snapshot_without_history();
         let query_owned = query.to_string();
         let mut query_engine = engine.clone();
         let (mut capsule, project_rules) = match self

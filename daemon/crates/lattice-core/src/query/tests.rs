@@ -94,6 +94,41 @@ fn query_snapshot_shares_adaptive_history_without_sharing_graph_publication() {
     assert_eq!(live.recorded_query_count("How does loginUser work?"), 2);
 }
 
+/// Eagle/agents-py: the same request asked repeatedly got a larger token
+/// budget each time (500 per repeat), so its files changed between identical
+/// calls; on agents-py `model_settings.py` led calls 1-3 and was gone by call 4.
+/// A request-local snapshot starts from an empty history and leaves the live
+/// engine's history alone.
+#[test]
+fn a_history_free_snapshot_answers_every_repeat_alike() {
+    let mut live = QueryEngine::new(build_test_graph(), None);
+    let query = "How does loginUser work?";
+    for _ in 0..5 {
+        live.query(query, None, false);
+    }
+    assert_eq!(live.recorded_query_count(query), 5);
+
+    let mut first = live.snapshot_without_history();
+    let first_capsule = first.query(query, None, false);
+    assert_eq!(first.recorded_query_count(query), 1);
+    for _ in 0..4 {
+        let mut again = live.snapshot_without_history();
+        let capsule = again.query(query, None, false);
+        assert_eq!(
+            again.recorded_query_count(query),
+            1,
+            "starts fresh each time"
+        );
+        assert_eq!(capsule.stats.tokens_used, first_capsule.stats.tokens_used);
+        assert_eq!(capsule.pivots.len(), first_capsule.pivots.len());
+    }
+    assert_eq!(
+        live.recorded_query_count(query),
+        5,
+        "the live history is untouched"
+    );
+}
+
 #[test]
 fn query_admission_rejects_at_fixed_capacity_without_queueing() {
     let admission = QueryAdmission::new(2).expect("valid capacity");

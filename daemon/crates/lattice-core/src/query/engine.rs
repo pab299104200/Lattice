@@ -303,6 +303,18 @@ impl QueryEngine {
         self.clone()
     }
 
+    /// A snapshot with an empty query history. The adaptive budget grows by
+    /// 500 tokens per repeat of the same query text; an answer that must be
+    /// the same for every ask (a change request an agent re-sends) cannot use
+    /// it. The live engine's history is not touched.
+    #[must_use]
+    pub fn snapshot_without_history(&self) -> Self {
+        Self {
+            query_history: Arc::new(Mutex::new(HashMap::new())),
+            ..self.clone()
+        }
+    }
+
     /// Capture the current immutable graph generation without copying it.
     ///
     /// This is useful to callers that need a stable structural view but do not

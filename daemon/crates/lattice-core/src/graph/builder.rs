@@ -31,7 +31,11 @@ impl GraphBuilder {
     /// them avoids materializing a second full parsed-file collection while a
     /// replacement graph is under construction.
     pub fn build_from_files<'a>(files: impl IntoIterator<Item = &'a ParsedFile>) -> CodeGraph {
-        let files = files.into_iter().collect::<Vec<_>>();
+        // Path order, not arrival order: files arrive as parsing completes,
+        // and both node order and the first global match for a reference
+        // follow file order. The same files must give the same graph.
+        let mut files = files.into_iter().collect::<Vec<_>>();
+        files.sort_by(|a, b| a.file.cmp(&b.file));
         let mut graph = CodeGraph::new();
 
         // name_lookup: symbol name → list of SymbolIds with that name
