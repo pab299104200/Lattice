@@ -132,6 +132,9 @@ pub struct McpHandler {
     /// How long a graph-reading tool call waits for a workspace's first graph
     /// while it is being indexed (`LATTICE_BOOTSTRAP_WAIT_SECS`).
     first_graph_wait: std::time::Duration,
+    /// How long a query job waits for a free worker before the request is
+    /// answered "busy".
+    query_admission_wait: std::time::Duration,
     context_cache: Arc<Mutex<ContextHandleCache>>,
     session_metrics: Arc<Mutex<SessionMetrics>>,
     adoption_metrics: Arc<AdoptionMetricsStore>,
@@ -680,6 +683,12 @@ struct StatusSnapshot {
 }
 
 const MAX_CONCURRENT_QUERY_JOBS: usize = 2;
+/// A query job waits this long for a free worker before its request is
+/// answered "busy". Jobs take well under a second, so several agents calling
+/// at once are served in turn; the bound keeps a stuck worker from building a
+/// queue of stale requests.
+const QUERY_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+const QUERY_ADMISSION_POLL: std::time::Duration = std::time::Duration::from_millis(15);
 
 #[derive(Debug, PartialEq, Eq)]
 enum QueryJobError {
@@ -938,6 +947,7 @@ impl McpHandler {
             index_work,
             runtime_work: Arc::new(RuntimeWorkTracker::default()),
             first_graph_wait: first_graph_wait_from_env(),
+            query_admission_wait: QUERY_ADMISSION_WAIT,
             context_cache: Arc::new(Mutex::new(ContextHandleCache::new_with_persistence(
                 context_cache_path,
             ))),
@@ -993,6 +1003,12 @@ impl McpHandler {
     ) -> Self {
         self.checkout_id = checkout_id;
         self.parsed_cache = parsed_cache;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_query_admission_wait(mut self, wait: std::time::Duration) -> Self {
+        self.query_admission_wait = wait;
         self
     }
 
@@ -1430,15 +1446,24 @@ impl McpHandler {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        let permit = self
-            .query_admission
-            .try_acquire()
-            .map_err(|error| match error {
-                QueryAdmissionError::CapacityExhausted { .. } => QueryJobError::Busy,
-                QueryAdmissionError::InvalidCapacity => {
+        // Wait, bounded, for a free worker: several agents calling at once
+        // are served in turn instead of being told to retry. The wait is a
+        // plain await, so a cancelled request leaves the queue at once.
+        let admission_deadline = Instant::now() + self.query_admission_wait;
+        let permit = loop {
+            match self.query_admission.try_acquire() {
+                Ok(permit) => break permit,
+                Err(QueryAdmissionError::CapacityExhausted { .. }) => {
+                    if Instant::now() >= admission_deadline {
+                        return Err(QueryJobError::Busy);
+                    }
+                    tokio::time::sleep(QUERY_ADMISSION_POLL).await;
+                }
+                Err(QueryAdmissionError::InvalidCapacity) => {
                     unreachable!("McpHandler constructs query admission with a positive capacity")
                 }
-            })?;
+            }
+        };
         let runtime_work = self.runtime_work.begin();
         tokio::task::spawn_blocking(move || {
             let (_permit, _runtime_work) = (permit, runtime_work);
@@ -17291,16 +17316,19 @@ mod tests {
         std::fs::remove_dir_all(workspace_root).expect("remove temp workspace");
     }
 
-    #[tokio::test]
-    async fn query_workers_reject_excess_work_without_queueing() {
-        let (handler, _, workspace_root) = build_memory_test_handler("query-capacity");
-        let handler = Arc::new(handler);
+    /// Occupy every query worker; returns the release senders and workers.
+    async fn occupy_query_workers(
+        handler: &Arc<McpHandler>,
+    ) -> (
+        Vec<oneshot::Sender<()>>,
+        Vec<tokio::task::JoinHandle<Result<(), QueryJobError>>>,
+    ) {
         let mut releases = Vec::new();
         let mut workers = Vec::new();
         for _ in 0..super::MAX_CONCURRENT_QUERY_JOBS {
             let (started_tx, started_rx) = oneshot::channel();
             let (release_tx, release_rx) = oneshot::channel();
-            let worker_handler = Arc::clone(&handler);
+            let worker_handler = Arc::clone(handler);
             workers.push(tokio::spawn(async move {
                 worker_handler
                     .run_query_job(move || {
@@ -17312,8 +17340,54 @@ mod tests {
             started_rx.await.expect("query worker started");
             releases.push(release_tx);
         }
+        (releases, workers)
+    }
 
+    /// Eagle evaluation: with 6 agents calling prepare_change at once, 12 of
+    /// 18 calls were refused in about 40 ms with "query workers are busy;
+    /// retry shortly", although each answer takes under a second. Excess work
+    /// now waits, bounded, for the next free worker.
+    #[tokio::test]
+    async fn excess_query_work_waits_for_a_free_worker() {
+        let (handler, _, workspace_root) = build_memory_test_handler("query-queue");
+        let handler = Arc::new(handler);
+        let (mut releases, workers) = occupy_query_workers(&handler).await;
+
+        let waiting = {
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move { handler.run_query_job(|| 7).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !waiting.is_finished(),
+            "the extra job waits rather than failing"
+        );
+        releases
+            .pop()
+            .expect("one release")
+            .send(())
+            .expect("free one worker");
+        assert_eq!(waiting.await.expect("join"), Ok(7));
+
+        for release in releases {
+            release.send(()).expect("release query worker");
+        }
+        for worker in workers {
+            worker.await.expect("worker join").expect("query job");
+        }
+        std::fs::remove_dir_all(workspace_root).expect("remove temp workspace");
+    }
+
+    #[tokio::test]
+    async fn excess_query_work_is_refused_after_the_admission_wait() {
+        let (handler, _, workspace_root) = build_memory_test_handler("query-queue-bounded");
+        let handler = Arc::new(handler.with_query_admission_wait(Duration::from_millis(150)));
+        let (releases, workers) = occupy_query_workers(&handler).await;
+
+        let started = std::time::Instant::now();
         assert_eq!(handler.run_query_job(|| ()).await, Err(QueryJobError::Busy));
+        assert!(started.elapsed() >= Duration::from_millis(150));
+
         for release in releases {
             release.send(()).expect("release query worker");
         }
