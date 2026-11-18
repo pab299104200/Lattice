@@ -7019,6 +7019,7 @@ impl McpHandler {
                         lattice_core::intelligence::ExactKind::Name => "exact_name",
                         lattice_core::intelligence::ExactKind::Text => "exact_text",
                         lattice_core::intelligence::ExactKind::Route => "exact_route",
+                        lattice_core::intelligence::ExactKind::Path => "exact_path",
                     },
                 })
             })
@@ -12459,6 +12460,7 @@ fn pin_exact_hits(
                 "handles or calls route `{}` at line {}",
                 hit.matched, hit.line
             ),
+            ExactKind::Path => format!("in module `{}`", hit.matched),
         };
         let existing = bundle.symbols.iter().position(|symbol| {
             symbol.file == hit.file && Some(symbol.symbol.as_str()) == hit.symbol.as_deref()
@@ -12574,6 +12576,7 @@ fn pin_exact_hits_in_capsule(
                     "handles or calls route `{}` at line {}",
                     hit.matched, hit.line
                 ),
+                ExactKind::Path => format!("in module `{}`", hit.matched),
             },
         });
     }
@@ -12733,6 +12736,7 @@ fn answer_confidence(
             ExactKind::Route => {
                 format!("route `{}` found at {}:{}", hit.matched, hit.file, hit.line)
             }
+            ExactKind::Path => format!("module `{}` is {}", hit.matched, hit.file),
         };
         return json!({"level": "exact", "reason": reason});
     }

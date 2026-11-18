@@ -299,3 +299,84 @@ fn library_definitions_lead_example_and_test_definitions() {
         "backend/src/soap/api/admin_ledger.py"
     ));
 }
+
+/// agents-py a14: `retry_policies = _RetryPolicies()` is a module-level
+/// assignment in the library, and the only symbol bodies naming it were in
+/// examples, so the examples answered and the library was never read. A
+/// top-level assignment is a definition, as `rg '^retry_policies ='` finds it.
+#[test]
+fn a_module_level_assignment_is_the_definition_examples_are_not() {
+    let library = "class _RetryPolicies:\n    def never(self):\n        return None\n\n\nretry_policies = _RetryPolicies()\n";
+    let example = "def main():\n    policy = retry_policies.never()\n    return policy\n";
+    let mut builder = GraphBuilder::new();
+    builder.add_file(parse_file("examples/basic/retry.py", example).unwrap());
+    builder.add_file(parse_file("src/agents/retry.py", library).unwrap());
+    let graph = builder.build();
+    let sources = |file: &str| match file {
+        "examples/basic/retry.py" => Some(example.to_string()),
+        "src/agents/retry.py" => Some(library.to_string()),
+        _ => None,
+    };
+    let indexed = vec![
+        "examples/basic/retry.py".to_string(),
+        "src/agents/retry.py".to_string(),
+    ];
+    let hits = super::exact::exact_matches_in_sources(
+        &graph,
+        "Add a retry_policies helper that retries only on given error codes",
+        &indexed,
+        sources,
+    );
+    let first = hits.first().expect("a definition");
+    assert_eq!(
+        (first.file.as_str(), first.line, first.kind),
+        ("src/agents/retry.py", 6, ExactKind::Name),
+        "{hits:?}"
+    );
+}
+
+/// sox s10: "... for the csv_population plugin ..." names a package
+/// directory, `plugins/csv_population/`, not a symbol. Text matches spread
+/// over seeds, tests and fixtures; the package's own modules are the answer.
+#[test]
+fn a_name_that_is_a_module_or_package_resolves_to_its_files() {
+    let parser = "def parse_rows(text):\n    return []\n";
+    let plugin = "class CsvPopulationPlugin:\n    name = 'csv_population'\n";
+    let seed = "SYSTEMS = [{'plugin': 'csv_population'}]\n";
+    let mut builder = GraphBuilder::new();
+    builder
+        .add_file(parse_file("backend/src/soap/plugins/csv_population/parser.py", parser).unwrap());
+    builder
+        .add_file(parse_file("backend/src/soap/plugins/csv_population/plugin.py", plugin).unwrap());
+    builder.add_file(parse_file("backend/src/soap/registry/demo_seed.py", seed).unwrap());
+    builder.add_file(parse_file("backend/tests/test_csv.py", seed).unwrap());
+    let graph = builder.build();
+    let indexed: Vec<String> = [
+        "backend/src/soap/plugins/csv_population/parser.py",
+        "backend/src/soap/plugins/csv_population/plugin.py",
+        "backend/src/soap/registry/demo_seed.py",
+        "backend/tests/test_csv.py",
+    ]
+    .iter()
+    .map(|f| f.to_string())
+    .collect();
+    let hits = super::exact::exact_matches_in_sources(
+        &graph,
+        "Allow an optional department column for the csv_population plugin",
+        &indexed,
+        |_| None,
+    );
+    let files: Vec<&str> = hits.iter().map(|hit| hit.file.as_str()).collect();
+    assert_eq!(
+        files.iter().take(2).copied().collect::<Vec<_>>(),
+        [
+            "backend/src/soap/plugins/csv_population/parser.py",
+            "backend/src/soap/plugins/csv_population/plugin.py"
+        ],
+        "{hits:?}"
+    );
+    assert!(
+        hits.iter().take(2).all(|hit| hit.kind == ExactKind::Path),
+        "{hits:?}"
+    );
+}

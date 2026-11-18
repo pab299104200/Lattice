@@ -21,6 +21,9 @@ pub enum ExactKind {
     /// A handler for a route path the request names (`GET /me/sessions`),
     /// declared as a router prefix plus a path, or code using the full path.
     Route,
+    /// A file whose module or package is the name the request gives
+    /// (`csv_population` for `plugins/csv_population/parser.py`).
+    Path,
 }
 
 /// One exact hit, located as grep would report it.
@@ -321,6 +324,16 @@ pub fn exact_matches(graph: &CodeGraph, query: &str) -> Vec<ExactHit> {
 const MAX_SOURCE_SCAN_FILES: usize = 3_000;
 
 fn defines_name(line: &str, name: &str) -> bool {
+    // A module-level assignment (`retry_policies = _RetryPolicies()`,
+    // `TIMEOUT: int = 30`) at column 0.
+    if let Some(rest) = line.strip_prefix(name) {
+        let rest = rest.trim_start();
+        let assigns = rest.starts_with('=') && !rest.starts_with("==");
+        let annotated = rest.starts_with(':') && rest.contains('=') && !rest.contains("==");
+        if assigns || annotated {
+            return true;
+        }
+    }
     DEFINITION_KEYWORDS.iter().any(|keyword| {
         let pattern = format!("{keyword}{name}");
         line.match_indices(pattern.as_str()).any(|(at, _)| {
@@ -479,9 +492,103 @@ pub fn exact_matches_in_sources(
     indexed_files: &[String],
     read: impl Fn(&str) -> Option<String>,
 ) -> Vec<ExactHit> {
+    let hits = exact_matches_in_symbols_and_sources(graph, query, indexed_files, read);
+    let paths = path_hits(graph, query, indexed_files);
+    if paths.is_empty() {
+        return hits;
+    }
+    // A definition of the name leads; then the module or package it names;
+    // then the rest (text, routes, supporting code).
+    let (definitions, rest): (Vec<ExactHit>, Vec<ExactHit>) = hits
+        .into_iter()
+        .partition(|hit| hit.kind == ExactKind::Name && !is_supporting_code(&hit.file));
+    let mut out = definitions;
+    for hit in paths {
+        if !out.iter().any(|kept| kept.file == hit.file) {
+            out.push(hit);
+        }
+    }
+    for hit in rest {
+        if !out
+            .iter()
+            .any(|kept| kept.file == hit.file && kept.line == hit.line)
+        {
+            out.push(hit);
+        }
+    }
+    out.truncate(MAX_HITS);
+    out
+}
+
+/// Files whose directory or file stem is an identifier the request names:
+/// `csv_population` is the package `plugins/csv_population/`, as
+/// `fd csv_population` finds it. Tests, examples and docs are left out; more
+/// than `MAX_TEXT_FILES` files is no specific answer.
+fn path_hits(graph: &CodeGraph, query: &str, indexed_files: &[String]) -> Vec<ExactHit> {
+    let names: Vec<String> = requested_names(query)
+        .into_iter()
+        .filter(|name| identifier_shaped(name) && !name.contains('.'))
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let nodes = graph.all_nodes();
+    let files: std::collections::BTreeSet<&str> = nodes
+        .iter()
+        .map(|n| n.file.as_str())
+        .chain(indexed_files.iter().map(String::as_str))
+        .filter(|file| !is_doc_path(file) && !is_supporting_code(file))
+        .collect();
+    for name in names {
+        let matched: Vec<&str> = files
+            .iter()
+            .copied()
+            .filter(|file| {
+                let lower = file.to_ascii_lowercase();
+                let segments: Vec<&str> = lower.split('/').collect();
+                let (dirs, last) = segments.split_at(segments.len().saturating_sub(1));
+                let stem = last
+                    .first()
+                    .map(|base| base.split('.').next().unwrap_or(base))
+                    .unwrap_or("");
+                stem == name || dirs.iter().any(|dir| *dir == name)
+            })
+            .collect();
+        if matched.is_empty() || matched.len() > MAX_TEXT_FILES {
+            continue;
+        }
+        return matched
+            .into_iter()
+            .map(|file| {
+                let first = nodes
+                    .iter()
+                    .filter(|n| n.file == file && !is_doc(n))
+                    .min_by_key(|n| n.line);
+                ExactHit {
+                    file: file.to_string(),
+                    line: first.map_or(1, |n| n.line),
+                    symbol: first.map(|n| n.name.clone()),
+                    symbol_kind: first
+                        .map_or_else(String::new, |n| n.kind.short_code().to_string()),
+                    kind: ExactKind::Path,
+                    matched: name.clone(),
+                }
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
+fn exact_matches_in_symbols_and_sources(
+    graph: &CodeGraph,
+    query: &str,
+    indexed_files: &[String],
+    read: impl Fn(&str) -> Option<String>,
+) -> Vec<ExactHit> {
     let mut hits = exact_matches(graph, query);
     let routes = requested_routes(query);
-    if hits.iter().any(|hit| !is_test_file(&hit.file)) && routes.is_empty() {
+    if hits.iter().any(|hit| !is_supporting_code(&hit.file)) && routes.is_empty() {
         return hits;
     }
     let nodes: Vec<&GraphNode> = graph
@@ -513,7 +620,7 @@ pub fn exact_matches_in_sources(
             out.truncate(MAX_HITS);
             return out;
         }
-        if hits.iter().any(|hit| !is_test_file(&hit.file)) {
+        if hits.iter().any(|hit| !is_supporting_code(&hit.file)) {
             return hits;
         }
     }
@@ -536,6 +643,8 @@ pub fn exact_matches_in_sources(
         .collect();
     let mut definitions = Vec::new();
     let mut text_hits: Vec<Vec<ExactHit>> = vec![Vec::new(); texts.len()];
+    // Every non-test file counts toward how widespread a text is; examples
+    // that hold a definition are kept and sorted after the library.
     for file in files.iter().copied().filter(|file| !is_test_file(file)) {
         let Some(source) = read(file) else {
             continue;
