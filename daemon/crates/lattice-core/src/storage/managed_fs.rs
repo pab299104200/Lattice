@@ -7,8 +7,8 @@
 //! canonicalized or resolved again through the process working directory.
 use serde::{Deserialize, Serialize};
 
-/// Directory flushes issued by `SecureDir::sync` on this thread, for tests
-/// that bound how many full-device flushes an operation costs.
+// Directory flushes issued by `SecureDir::sync` on this thread, for tests
+// that bound how many full-device flushes an operation costs.
 thread_local! {
     static DIRECTORY_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

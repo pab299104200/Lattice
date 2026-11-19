@@ -64,15 +64,20 @@ The installer configures a lightweight MCP proxy that starts or reuses the local
 
 ONNX Runtime executes Lattice's local `all-MiniLM-L6-v2` embedding model. Embeddings help match natural-language questions to code whose identifiers use different wording. Inference runs locally; the runtime is not a coding agent or a cloud API.
 
-Install the checksum-verified model and tokenizer once per user:
+Semantic search is optional. `lattice install` checks whether the embedding model and ONNX Runtime are installed. If either is missing and the install runs in a terminal, it describes the feature (what it does, what it downloads, what it costs) and asks `Enable semantic search now? [y/N]`. A non-interactive install never prompts or downloads; it prints how to enable the feature later. To decide without the question:
 
 ```bash
-lattice install --with-embeddings
+lattice install --with-embeddings   # install the model and ONNX Runtime, no question
+lattice install --no-embeddings     # skip semantic search, no question
 ```
 
-The model lives at `~/.lattice/models/all-minilm-l6-v2-1110a243/`, or the complete bundle directory selected by `LATTICE_EMBEDDING_MODEL_DIR`. Repeating installation verifies and reuses a valid bundle. Downloads are staged and checked before activation.
+What is installed, once per user, each checksum-verified before activation:
+- The model and tokenizer at `~/.lattice/models/all-minilm-l6-v2-1110a243/` (about 87 MB), or the directory in `LATTICE_EMBEDDING_MODEL_DIR`.
+- ONNX Runtime 1.23.2 at `~/.lattice/onnxruntime/1.23.2/` (about 15-30 MB): the native library from Microsoft's official `onnxruntime` wheel on PyPI, pinned for macOS (arm64, x64), Linux (x64, arm64) and Windows (x64). Override the directory with `LATTICE_ONNX_RUNTIME_DIR`. Extraction uses `unzip` (macOS, Linux) or `tar` (Windows).
 
-**The model installer does not install the ONNX Runtime shared library.** Install a compatible native runtime separately. Lattice has been exercised with ONNX Runtime 1.23.2. Use the archive matching the executable's operating system and architecture from the [official runtime release](https://github.com/microsoft/onnxruntime/releases/tag/v1.23.2).
+The daemon looks for ONNX Runtime in this order: `ORT_DYLIB_PATH`, a library beside the `lattice` executable, then `~/.lattice/onnxruntime/1.23.2/`. Restart the daemon after enabling semantic search.
+
+On other platforms, or to use your own runtime build, install ONNX Runtime manually as below and set `ORT_DYLIB_PATH`.
 
 #### macOS (Apple Silicon)
 
@@ -347,7 +352,7 @@ An ordinary Git repository owns its shared storage in the primary checkout's `.l
 | Checkout cache | `checkouts/<checkout-id>/cache/`: graph, vectors, ANN accelerator, and navigation handles |
 | Checkout event history | Event database and snapshots outside the disposable cache bundle |
 | Telemetry | Repository-owned `adoption_metrics.sqlite3` |
-| User assets | Shared model bundle and separately installed ONNX Runtime |
+| User assets | Shared model bundle and ONNX Runtime under `~/.lattice/` (optional) |
 
 SQLite is the local persistence layer. Graph snapshots, exact vector storage, and ANN accelerators have distinct recovery roles. A damaged ANN accelerator can be reconstructed from SQLite vectors. Durable memory open failures never silently replace the database with an empty store.
 

@@ -20,6 +20,7 @@ mod index_health;
 mod index_work;
 mod install;
 mod install_project;
+mod install_semantic;
 mod lifecycle_log;
 mod memory_attribution;
 mod memory_retention_runtime;
