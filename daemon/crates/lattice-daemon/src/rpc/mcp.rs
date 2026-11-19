@@ -6024,6 +6024,17 @@ impl McpHandler {
         response_options: &WorkflowResponseOptions,
     ) -> Result<Value, (i32, String)> {
         attach_retrieval_completion_metadata(&mut value, request_control::current());
+        if let Some(object) = value.as_object_mut() {
+            let head = crate::repo_state::resolve_repo_state(&self.workspace_root);
+            object.insert(
+                "index".to_string(),
+                index_freshness_value(
+                    head.as_ref().and_then(|head| head.head_ref.as_deref()),
+                    head.as_ref().and_then(|head| head.head_oid.as_deref()),
+                    &self.index_health.freshness(INDEX_PENDING_FILES_SHOWN),
+                ),
+            );
+        }
         if self.is_indexing() {
             let snapshot_id = self.current_repo_epoch().await;
             attach_indexing_freshness(&mut value, snapshot_id);
@@ -10020,6 +10031,82 @@ fn attach_query_progress_metadata(value: &mut Value, progress: &QueryProgress) {
             Value::String("deadline".to_string()),
         );
     }
+}
+
+/// Pending files an answer names; the count covers the rest.
+const INDEX_PENDING_FILES_SHOWN: usize = 3;
+
+/// What an answer was computed from: the working tree (uncommitted edits
+/// included) on a branch at a commit, how long ago the index changed, and
+/// saved files not yet indexed.
+fn index_freshness_value(
+    head_ref: Option<&str>,
+    head_oid: Option<&str>,
+    freshness: &crate::index_health::IndexFreshness,
+) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert("source".into(), json!("working tree"));
+    if let Some(branch) = head_ref.map(|r| r.strip_prefix("refs/heads/").unwrap_or(r)) {
+        object.insert("branch".into(), json!(branch));
+    }
+    if let Some(oid) = head_oid {
+        object.insert(
+            "commit".into(),
+            json!(oid.chars().take(7).collect::<String>()),
+        );
+    }
+    if let Some(age) = freshness.updated_secs_ago {
+        object.insert("updated_s_ago".into(), json!(age));
+    }
+    object.insert("pending".into(), json!(freshness.pending));
+    if !freshness.pending_files.is_empty() {
+        object.insert("pending_files".into(), json!(freshness.pending_files));
+    }
+    Value::Object(object)
+}
+
+/// One Markdown line for [`index_freshness_value`].
+fn markdown_index_line(index: &Value) -> Option<String> {
+    let index = index.as_object()?;
+    // Bounded: the default Markdown answer has a 2,000-byte contract.
+    let branch = index.get("branch").and_then(Value::as_str).map(|branch| {
+        if branch.chars().count() > 24 {
+            format!("{}…", branch.chars().take(23).collect::<String>())
+        } else {
+            branch.to_string()
+        }
+    });
+    let mut line = "- Index: working tree".to_string();
+    match (branch, index.get("commit").and_then(Value::as_str)) {
+        (Some(branch), Some(commit)) => line.push_str(&format!(" at {branch}@{commit}")),
+        (Some(branch), None) => line.push_str(&format!(" at {branch}")),
+        (None, Some(commit)) => line.push_str(&format!(" at detached@{commit}")),
+        (None, None) => {}
+    }
+    if let Some(age) = index.get("updated_s_ago").and_then(Value::as_u64) {
+        line.push_str(&format!(" ({age} s ago)"));
+    }
+    let pending = index.get("pending").and_then(Value::as_u64).unwrap_or(0);
+    line.push_str(&format!(", {pending} pending"));
+    let files: Vec<&str> = index
+        .get("pending_files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !files.is_empty() {
+        let mut named = files
+            .iter()
+            .map(|file| format!("`{file}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if pending as usize > files.len() {
+            named.push_str(&format!(", +{} more", pending as usize - files.len()));
+        }
+        line.push_str(&format!("; read directly: {named}"));
+    }
+    Some(line)
 }
 
 fn attach_indexing_freshness(value: &mut Value, snapshot_id: u64) {
@@ -16049,6 +16136,55 @@ mod tests {
     /// was right 37 of 47 times, barely better than "weak" (31 of 45). When
     /// the independent text search also ranked that file in its top 3 it was
     /// right 19 of 20; otherwise 18 of 27. Strong now needs all three.
+    /// Every answer says what it was computed from: the working tree on a
+    /// branch at a commit, how long ago the index changed, and saved files not
+    /// yet indexed, which an agent should read directly.
+    #[test]
+    fn answers_report_index_freshness() {
+        let fresh = crate::index_health::IndexFreshness {
+            updated_secs_ago: Some(2),
+            pending: 0,
+            pending_files: Vec::new(),
+        };
+        let value =
+            super::index_freshness_value(Some("refs/heads/main"), Some("abc1234def5678"), &fresh);
+        assert_eq!(
+            value,
+            json!({"source": "working tree", "branch": "main", "commit": "abc1234", "updated_s_ago": 2, "pending": 0})
+        );
+        let summary =
+            super::build_tool_result_summary(&json!({"overview": "o", "index": value})).unwrap();
+        assert!(
+            summary.contains("- Index: working tree at main@abc1234 (2 s ago), 0 pending"),
+            "{summary}"
+        );
+
+        let busy = crate::index_health::IndexFreshness {
+            updated_secs_ago: Some(0),
+            pending: 4,
+            pending_files: vec!["src/a.py".into(), "src/b.py".into(), "src/c.py".into()],
+        };
+        let value = super::index_freshness_value(None, Some("abc1234def"), &busy);
+        assert_eq!(
+            value["pending_files"],
+            json!(["src/a.py", "src/b.py", "src/c.py"])
+        );
+        let summary =
+            super::build_tool_result_summary(&json!({"overview": "o", "index": value})).unwrap();
+        assert!(
+            summary.contains("- Index: working tree at detached@abc1234 (0 s ago), 4 pending; read directly: `src/a.py`, `src/b.py`, `src/c.py`, +1 more"),
+            "{summary}"
+        );
+
+        let none = crate::index_health::IndexFreshness {
+            updated_secs_ago: None,
+            pending: 0,
+            pending_files: Vec::new(),
+        };
+        let value = super::index_freshness_value(None, None, &none);
+        assert_eq!(value, json!({"source": "working tree", "pending": 0}));
+    }
+
     #[test]
     fn strong_needs_the_text_search_to_agree() {
         use lattice_core::intelligence::{GrepFallback, GrepFileHit};
@@ -22273,6 +22409,9 @@ fn build_tool_result_summary(value: &Value) -> Option<String> {
         }
     }
 
+    if let Some(line) = object_get(object, &["index"]).and_then(markdown_index_line) {
+        lines.push(line);
+    }
     if let Some(file) = first_result_file(object) {
         lines.push(format!("- Top file: `{}`", file));
     }

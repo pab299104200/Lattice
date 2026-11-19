@@ -475,6 +475,9 @@ impl FileWatcher {
                     if changed_paths.contains(&path) {
                         continue;
                     }
+                    if let Some(file) = self.pending_key(&path) {
+                        self.index_health.mark_pending([file]);
+                    }
                     changed_paths.push(path);
                     #[cfg(test)]
                     self.observed_source_event_count
@@ -611,7 +614,23 @@ impl FileWatcher {
                     }))
     }
 
+    /// Index a batch, then stop reporting its files as pending.
     async fn process_changes(&self, paths: Vec<PathBuf>) {
+        let pending: Vec<String> = paths
+            .iter()
+            .filter_map(|path| self.pending_key(path))
+            .collect();
+        self.process_changes_now(paths).await;
+        self.index_health.clear_pending(&pending);
+    }
+
+    /// The workspace-relative path answers name a pending file by.
+    fn pending_key(&self, path: &Path) -> Option<String> {
+        let relative = path.strip_prefix(&self.workspace_root).ok()?;
+        Some(relative.to_string_lossy().replace('\\', "/"))
+    }
+
+    async fn process_changes_now(&self, paths: Vec<PathBuf>) {
         self.index_readiness.wait().await;
         let mut changes = self.classify_changes(paths).await;
         let source_snapshot_paths = changes.source_paths.clone();
@@ -1530,6 +1549,30 @@ mod tests {
         );
         assert_eq!(snapshot.polling_interval_secs, Some(30));
         assert!(snapshot.last_poll_epoch_secs.is_some());
+    }
+
+    /// A saved file is reported as pending in answers from the moment the
+    /// watcher sees it until its batch is indexed.
+    #[tokio::test]
+    async fn a_saved_file_is_pending_until_its_batch_is_indexed() {
+        let root = unique_test_root("watch-pending");
+        let path = root.join("src/app.ts");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "export function app(): void {}").unwrap();
+        let (watcher, _, _, _, _) = test_watcher(root.clone());
+        let mut changed = Vec::new();
+        watcher.handle_event(
+            notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any))
+                .add_path(path.clone()),
+            &mut changed,
+        );
+        let pending = watcher.index_health.freshness(3);
+        assert_eq!(pending.pending_files, ["src/app.ts"], "{pending:?}");
+
+        watcher.process_changes(changed).await;
+        assert_eq!(watcher.index_health.freshness(3).pending, 0);
+        assert!(watcher.index_health.freshness(3).updated_secs_ago.is_some());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
