@@ -345,6 +345,11 @@ pub trait EmbeddingProvider: Send + Sync {
     ) -> Result<()> {
         Ok(())
     }
+    /// The membership last published for this checkout (vector id -> object
+    /// key), or `None` when the provider does not record one.
+    fn published_membership(&self) -> Result<Option<BTreeMap<String, String>>> {
+        Ok(None)
+    }
 }
 
 impl EmbeddingProvider for EmbeddingEngine {
@@ -429,6 +434,9 @@ impl EmbeddingProvider for CachedEmbeddingEngine {
             self.cache
                 .update_checkout_membership(&self.checkout_id, remove_prefixes, members)
         }
+    }
+    fn published_membership(&self) -> Result<Option<BTreeMap<String, String>>> {
+        Ok(Some(self.cache.checkout_membership(&self.checkout_id)?))
     }
 }
 

@@ -454,6 +454,26 @@ impl EmbeddingObjectCache {
         Ok(())
     }
 
+    /// The membership recorded for a checkout: vector id -> object key.
+    pub fn checkout_membership(&self, checkout_id: &str) -> Result<BTreeMap<String, String>> {
+        validate_component(checkout_id)?;
+        let connection = self
+            .index
+            .lock()
+            .map_err(|_| anyhow::anyhow!("embedding index lock poisoned"))?;
+        let mut statement =
+            connection.prepare("SELECT member, object_key FROM membership WHERE checkout=?1")?;
+        let rows = statement.query_map([checkout_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut members = BTreeMap::new();
+        for row in rows {
+            let (member, key) = row?;
+            members.insert(member, key);
+        }
+        Ok(members)
+    }
+
     pub fn update_checkout_membership(
         &self,
         checkout_id: &str,

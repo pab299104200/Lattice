@@ -52,6 +52,13 @@ pub trait VectorIndex: Send + Sync {
 
     fn delete_by_file(&self, file: &str) -> Result<(), LatticeError>;
 
+    /// Stored vectors per file, or `None` when the backend cannot say.
+    fn stored_file_counts(
+        &self,
+    ) -> Result<Option<std::collections::BTreeMap<String, usize>>, LatticeError> {
+        Ok(None)
+    }
+
     fn clear_all(&self) -> Result<(), LatticeError>;
 
     fn search(&self, query: &[f32], top_k: usize) -> Result<Vec<VectorSearchResult>, LatticeError>;

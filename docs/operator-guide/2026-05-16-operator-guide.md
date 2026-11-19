@@ -51,7 +51,7 @@ Operational rules:
 - Use the CLI query commands from shell-based agents or manual diagnostics when MCP tool loading is unavailable or slower than a shell call.
 - Use `LATTICE_DAEMON_ADDR` only when the default loopback listener `127.0.0.1:47659` conflicts with another local service.
 - Bound resident daemon memory with `LATTICE_MAX_LOADED_WORKSPACES` and `LATTICE_WORKSPACE_IDLE_TTL_SECS`; defaults are `8` loaded runtimes and `1800` seconds idle TTL.
-- Leave `LATTICE_ENABLE_BACKGROUND_VECTOR_SYNC` unset unless the operator explicitly wants full-graph semantic embedding sync during background indexing.
+- Background semantic vector sync is on by default when an embedding model is installed; the first sync of a repository embeds every symbol in the background and later syncs re-embed only changed files. Set `LATTICE_ENABLE_BACKGROUND_VECTOR_SYNC=0` to turn it off.
 - Prefer compact responses first; use diagnostic modes to investigate misses.
 - Use `context` with `mode=expand` for focused follow-up from returned handles.
 - Treat stale, contradicted, superseded, expired, and invalidated memory labels as trust boundaries.
@@ -84,7 +84,7 @@ Use this order for common failures:
 
 1. Daemon not responding: confirm the MCP client command points at `daemon/target/release/lattice --stdio --workspace <workspace>`, stop stale `lattice` processes, restart the client, then run `lattice doctor`.
 2. High daemon memory: lower `LATTICE_WORKSPACE_IDLE_TTL_SECS`, lower `LATTICE_MAX_LOADED_WORKSPACES`, close idle MCP clients, and confirm logs show idle workspace eviction.
-3. High daemon CPU: check whether initial indexing is still running; keep `LATTICE_ENABLE_BACKGROUND_VECTOR_SYNC` unset unless full semantic sync is intentionally scheduled.
+3. High daemon CPU: check whether initial indexing is still running; the first semantic vector sync of a repository is CPU-heavy (minutes on large repositories); set `LATTICE_ENABLE_BACKGROUND_VECTOR_SYNC=0` to stop it.
 4. Missing context: run `context` with focused or diagnostic options and inspect excluded candidates.
 5. Stale or wrong memory: run `status` with `scope=memory` or `recall` with `mode=verify` and inspect the returned evidence.
 6. Proposal confusion: inspect memory-evolution results through `remember`/`recall` and the daemon-internal event trace if needed.

@@ -194,13 +194,35 @@ struct SourceFileRecord {
     size_bytes: i64,
 }
 
+/// On unless `LATTICE_ENABLE_BACKGROUND_VECTOR_SYNC` is `0`/`false`/`no`/`off`.
+/// The first sync of a repository embeds every symbol in the background;
+/// later syncs re-embed only changed files.
 pub(crate) fn background_vector_sync_enabled() -> bool {
-    matches!(
+    vector_sync_setting_enabled(
         std::env::var("LATTICE_ENABLE_BACKGROUND_VECTOR_SYNC")
             .ok()
             .as_deref(),
-        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
     )
+}
+
+fn vector_sync_setting_enabled(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "false" | "no" | "off")
+    )
+}
+
+#[cfg(test)]
+mod vector_sync_setting_tests {
+    #[test]
+    fn background_vector_sync_is_on_unless_turned_off() {
+        for value in [None, Some("1"), Some("true"), Some("yes"), Some("")] {
+            assert!(super::vector_sync_setting_enabled(value), "{value:?}");
+        }
+        for value in ["0", "false", "FALSE", "no", "off"] {
+            assert!(!super::vector_sync_setting_enabled(Some(value)), "{value}");
+        }
+    }
 }
 
 pub(crate) async fn load_incremental_manifest(

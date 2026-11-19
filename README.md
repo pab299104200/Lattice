@@ -180,7 +180,7 @@ lattice status --workspace /path/to/project --scope index --json
 
 On Windows, use your project path, such as `C:\Projects\Beacon`, and reopen the terminal or desktop client after setting the user environment. A Windows service requires its own launch environment. Coordinate daemon restarts with other workspace users; installing the library does not restart Lattice automatically.
 
-Full-graph background vector synchronization is opt-in: set `LATTICE_ENABLE_BACKGROUND_VECTOR_SYNC=1` in the daemon environment to enable it. It adds indexing work, particularly on large repositories. A loaded runtime alone does not establish that every source file has a vector. See [embedding provisioning](docs/architecture/2026-08-13-embedding-provisioning.md) and [embedding storage](docs/embedding-storage.md).
+Background vector synchronization is on by default when an embedding model and ONNX Runtime are installed. The first sync embeds every symbol in the background after the graph is ready (about 7 minutes of CPU for a 1,500-file repository); queries are answered meanwhile and other workspaces keep indexing. Later syncs, including every daemon restart, re-embed only files whose content changed (under a second when nothing changed). Set `LATTICE_ENABLE_BACKGROUND_VECTOR_SYNC=0` to turn it off. A loaded runtime alone does not establish that every source file has a vector. See [embedding provisioning](docs/architecture/2026-08-13-embedding-provisioning.md) and [embedding storage](docs/embedding-storage.md).
 
 ## Use Lattice
 
@@ -431,7 +431,7 @@ Every workspace with a connected agent gets a shard, so there is no count to tun
 | `LATTICE_MATERIALIZATION_BUDGET_BYTES` | `2147483648`; logical materialization admission |
 | `LATTICE_USER_CACHE_BUDGET_BYTES` | `8589934592`; accounting across proven repository homes |
 | `LATTICE_DISPOSABLE_CACHE_BUDGET_BYTES` | `6442450944`; disposable class budget |
-| `LATTICE_ENABLE_BACKGROUND_VECTOR_SYNC` | Disabled; set `1` for full background vector sync |
+| `LATTICE_ENABLE_BACKGROUND_VECTOR_SYNC` | Enabled; set `0` to stop background semantic vector sync |
 | `LATTICE_SEMANTIC_FUSION` | Enabled; when stored vectors exist, `prepare_change` adds the embedding ranking as a third ranking beside symbol names and file text. Set `0` to disable |
 | `LATTICE_EMBEDDING_SUBPROCESS` | Disabled (experimental); set `1` to run the ONNX embedding engine in a recyclable child process so its memory arena stays out of the daemon's footprint. Falls back to the in-process engine on any child failure. Tune with `LATTICE_EMBEDDING_SUBPROCESS_RSS_LIMIT_MB` (default `1536`) and `LATTICE_EMBEDDING_SUBPROCESS_TIMEOUT_SECS` (default `30`) |
 | `LATTICE_LIFECYCLE_LOG_DIR` | `~/.lattice/logs`; process lifecycle log directory |

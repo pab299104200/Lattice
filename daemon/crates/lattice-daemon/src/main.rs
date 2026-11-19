@@ -725,14 +725,46 @@ pub(crate) async fn build_workspace_runtime(
                                 let eng = engine_bg.lock().await;
                                 eng.graph().clone()
                             };
-                            if let Some(index) = vector_index_bg.as_ref() {
-                                if let Err(e) = crate::vector_sync::sync_full_graph_embeddings(
-                                    &graph_snapshot,
-                                    emb.as_ref(),
-                                    index.as_ref(),
-                                ) {
-                                    tracing::warn!("Failed to sync semantic index: {}", e);
+                            if let Some(index) = vector_index_bg.clone() {
+                                // Queries do not wait for embeddings: the graph
+                                // answers now, and vectors join as they are
+                                // written. A restart with an unchanged graph
+                                // embeds nothing.
+                                indexing_bg.store(false, std::sync::atomic::Ordering::Relaxed);
+                                index_readiness_bg.mark_ready();
+                                tracing::info!(
+                                    "Background indexing complete for {}",
+                                    ws_root.display()
+                                );
+                                // Embedding a large repository takes minutes;
+                                // it must not hold the index-work slot that
+                                // other workspaces need to index.
+                                drop(index_permit);
+                                let emb = Arc::clone(&emb);
+                                let workspace = ws_root.display().to_string();
+                                let synced = tokio::task::spawn_blocking(move || {
+                                    crate::vector_sync::sync_full_graph_embeddings(
+                                        &graph_snapshot,
+                                        emb.as_ref(),
+                                        index.as_ref(),
+                                    )
+                                })
+                                .await;
+                                match synced {
+                                    Ok(Ok(stats)) => tracing::info!(
+                                        mode = stats.mode,
+                                        embedded_nodes = stats.embedded_nodes,
+                                        elapsed_ms = stats.elapsed_ms as u64,
+                                        "Background semantic sync finished for {workspace}"
+                                    ),
+                                    Ok(Err(e)) => {
+                                        tracing::warn!("Failed to sync semantic index: {}", e)
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("Semantic sync worker failed: {}", e)
+                                    }
                                 }
+                                return;
                             } else {
                                 tracing::info!(
                                     "No vector index configured, semantic search disabled"
@@ -740,7 +772,7 @@ pub(crate) async fn build_workspace_runtime(
                             }
                         } else {
                             tracing::info!(
-                                "Background semantic sync disabled for {}; set LATTICE_ENABLE_BACKGROUND_VECTOR_SYNC=1 to enable",
+                                "Background semantic sync disabled for {} (LATTICE_ENABLE_BACKGROUND_VECTOR_SYNC=0)",
                                 ws_root.display()
                             );
                         }
