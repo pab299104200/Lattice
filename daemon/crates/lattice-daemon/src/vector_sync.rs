@@ -4,7 +4,7 @@ use lattice_core::graph::{CodeGraph, GraphNode};
 use lattice_core::storage::{VectorIndex, VectorScope};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MAX_EMBED_TEXT_CHARS: usize = 1800;
 const MAX_BODY_SUMMARY_CHARS: usize = 420;
@@ -87,10 +87,60 @@ pub(crate) fn sync_full_graph_embeddings(
     embedding_engine: &dyn EmbeddingProvider,
     vector_index: &dyn VectorIndex,
 ) -> Result<VectorSyncStats> {
-    if let Some(stats) = reconcile_with_published(graph, embedding_engine, vector_index)? {
+    sync_full_graph_embeddings_paced(
+        graph,
+        embedding_engine,
+        vector_index,
+        &|| false,
+        Duration::ZERO,
+    )
+}
+
+/// Symbols embedded between two checks of `yield_to`: about 1.5 s of CPU
+/// for the MiniLM model on four threads, so index work waits at most that.
+pub(crate) const BACKGROUND_EMBED_CHUNK: usize = 64;
+/// How often a background sync checks whether index work has finished.
+pub(crate) const BACKGROUND_YIELD_POLL: Duration = Duration::from_millis(200);
+/// Longest a background sync waits for index work before one more chunk.
+const MAX_YIELD_PER_CHUNK: Duration = Duration::from_secs(60);
+
+/// [`sync_full_graph_embeddings`] that gives way to other work: before each
+/// chunk of `BACKGROUND_EMBED_CHUNK` texts it waits, in steps of `poll`, while
+/// `yield_to` is true (up to `MAX_YIELD_PER_CHUNK`). The first embedding of a
+/// large repository takes minutes of CPU; indexing must not wait behind it.
+pub(crate) fn sync_full_graph_embeddings_paced(
+    graph: &CodeGraph,
+    embedding_engine: &dyn EmbeddingProvider,
+    vector_index: &dyn VectorIndex,
+    yield_to: &dyn Fn() -> bool,
+    poll: Duration,
+) -> Result<VectorSyncStats> {
+    let pace = Pace { yield_to, poll };
+    if let Some(stats) = reconcile_with_published(graph, embedding_engine, vector_index, &pace)? {
         return Ok(stats);
     }
-    rebuild_all_embeddings(graph, embedding_engine, vector_index)
+    rebuild_all_embeddings(graph, embedding_engine, vector_index, &pace)
+}
+
+struct Pace<'a> {
+    yield_to: &'a dyn Fn() -> bool,
+    poll: Duration,
+}
+
+impl Pace<'_> {
+    fn none() -> Pace<'static> {
+        Pace {
+            yield_to: &|| false,
+            poll: Duration::ZERO,
+        }
+    }
+
+    fn wait(&self) {
+        let started = Instant::now();
+        while (self.yield_to)() && started.elapsed() < MAX_YIELD_PER_CHUNK {
+            std::thread::sleep(self.poll);
+        }
+    }
 }
 
 /// `None` when there is no earlier generation to reconcile with.
@@ -98,6 +148,7 @@ fn reconcile_with_published(
     graph: &CodeGraph,
     embedding_engine: &dyn EmbeddingProvider,
     vector_index: &dyn VectorIndex,
+    pace: &Pace<'_>,
 ) -> Result<Option<VectorSyncStats>> {
     let started = Instant::now();
     // A changed model identity clears the stored vectors here, which makes
@@ -167,11 +218,12 @@ fn reconcile_with_published(
         );
         return Ok(Some(stats));
     }
-    Ok(Some(sync_changed_files_embeddings(
+    Ok(Some(sync_changed_files_paced(
         graph,
         &changed,
         embedding_engine,
         vector_index,
+        pace,
     )?))
 }
 
@@ -179,6 +231,7 @@ fn rebuild_all_embeddings(
     graph: &CodeGraph,
     embedding_engine: &dyn EmbeddingProvider,
     vector_index: &dyn VectorIndex,
+    pace: &Pace<'_>,
 ) -> Result<VectorSyncStats> {
     let _publication = embedding_engine.publication_lease()?;
     let _vector_publication = vector_index.begin_publication()?;
@@ -192,6 +245,7 @@ fn rebuild_all_embeddings(
         graph.all_nodes().into_iter(),
         embedding_engine,
         vector_index,
+        pace,
     )?;
     vector_index.flush()?;
     embedding_engine.publish_membership(&batch.memberships, true, &[])?;
@@ -228,6 +282,22 @@ pub(crate) fn sync_changed_files_embeddings(
     embedding_engine: &dyn EmbeddingProvider,
     vector_index: &dyn VectorIndex,
 ) -> Result<VectorSyncStats> {
+    sync_changed_files_paced(
+        graph,
+        changed_files,
+        embedding_engine,
+        vector_index,
+        &Pace::none(),
+    )
+}
+
+fn sync_changed_files_paced(
+    graph: &CodeGraph,
+    changed_files: &[String],
+    embedding_engine: &dyn EmbeddingProvider,
+    vector_index: &dyn VectorIndex,
+    pace: &Pace<'_>,
+) -> Result<VectorSyncStats> {
     let _publication = embedding_engine.publication_lease()?;
     let _vector_publication = vector_index.begin_publication()?;
     if let Some(identity) = embedding_engine.storage_identity()? {
@@ -260,6 +330,7 @@ pub(crate) fn sync_changed_files_embeddings(
             .filter(|node| changed.contains(node.file.as_str())),
         embedding_engine,
         vector_index,
+        pace,
     )?;
     vector_index.flush()?;
     let remove_prefixes: Vec<String> = changed
@@ -300,11 +371,12 @@ fn upsert_graph_nodes<'a>(
     nodes: impl IntoIterator<Item = &'a GraphNode>,
     embedding_engine: &dyn EmbeddingProvider,
     vector_index: &dyn VectorIndex,
+    pace: &Pace<'_>,
 ) -> Result<UpsertBatchStats> {
     let collected_nodes: Vec<&GraphNode> = nodes.into_iter().collect();
     let mut stats = UpsertBatchStats::default();
     let targets = embedding_targets(&collected_nodes, &mut stats);
-    embed_and_upsert(targets, stats, embedding_engine, vector_index)
+    embed_and_upsert(targets, stats, embedding_engine, vector_index, pace)
 }
 
 type EmbeddingTarget = (String, String, String, usize, VectorScope);
@@ -374,29 +446,33 @@ fn embed_and_upsert(
     mut stats: UpsertBatchStats,
     embedding_engine: &dyn EmbeddingProvider,
     vector_index: &dyn VectorIndex,
+    pace: &Pace<'_>,
 ) -> Result<UpsertBatchStats> {
-    let texts: Vec<&str> = targets.iter().map(|target| target.0.as_str()).collect();
-    match embedding_engine.embed_batch(&texts) {
-        Ok(vectors) if vectors.len() == targets.len() => {
-            for ((_, file, name, offset, scope), vector) in targets.iter().zip(vectors) {
-                vector_index.upsert_vector_in_scope(file, name, *offset, *scope, &vector)?;
-                stats.embedded_nodes += 1;
-            }
-            for (text, file, name, offset, scope) in &targets {
-                if let Some(key) = embedding_engine.object_key(text)? {
-                    stats
-                        .memberships
-                        .insert(member_id(file, *scope, name, *offset), key);
+    for chunk in targets.chunks(BACKGROUND_EMBED_CHUNK) {
+        pace.wait();
+        let texts: Vec<&str> = chunk.iter().map(|target| target.0.as_str()).collect();
+        match embedding_engine.embed_batch(&texts) {
+            Ok(vectors) if vectors.len() == chunk.len() => {
+                for ((_, file, name, offset, scope), vector) in chunk.iter().zip(vectors) {
+                    vector_index.upsert_vector_in_scope(file, name, *offset, *scope, &vector)?;
+                    stats.embedded_nodes += 1;
+                }
+                for (text, file, name, offset, scope) in chunk {
+                    if let Some(key) = embedding_engine.object_key(text)? {
+                        stats
+                            .memberships
+                            .insert(member_id(file, *scope, name, *offset), key);
+                    }
                 }
             }
-        }
-        Ok(vectors) => {
-            stats.failed_nodes += targets.len();
-            tracing::warn!(expected = targets.len(), actual = vectors.len(), "Embedding provider returned an incomplete batch; semantic vectors were not published and lexical retrieval remains available");
-        }
-        Err(err) => {
-            stats.failed_nodes += targets.len();
-            tracing::warn!(error = %err, failed_nodes = targets.len(), "Embedding batch failed; lexical retrieval remains available");
+            Ok(vectors) => {
+                stats.failed_nodes += chunk.len();
+                tracing::warn!(expected = chunk.len(), actual = vectors.len(), "Embedding provider returned an incomplete batch; those vectors were not published and lexical retrieval remains available");
+            }
+            Err(err) => {
+                stats.failed_nodes += chunk.len();
+                tracing::warn!(error = %err, failed_nodes = chunk.len(), "Embedding batch failed; lexical retrieval remains available");
+            }
         }
     }
     Ok(stats)
@@ -914,6 +990,50 @@ def upsert_renewal_policy(org_id, payload):
                 builder.add_file(parse_file(file, source).unwrap());
             }
             builder.build()
+        }
+
+        /// Three repos starting together: agents-py's first index took 39 s
+        /// instead of 18 s while Eagle's first embedding used the CPU. A
+        /// background sync now embeds in chunks and, before each chunk, waits
+        /// while index work is running anywhere in the daemon.
+        #[test]
+        fn a_background_sync_waits_for_index_work_between_chunks() {
+            let source: String = (0..600)
+                .map(|i| format!("def f{i}():\n    return {i}\n\n"))
+                .collect();
+            let graph = graph(&[("src/many.py", source.as_str())]);
+            let provider = Provider::default();
+            let index = Index::default();
+            let asked = std::cell::Cell::new(0usize);
+            let busy_for = std::cell::Cell::new(3usize);
+            let pace = || {
+                asked.set(asked.get() + 1);
+                if busy_for.get() > 0 {
+                    busy_for.set(busy_for.get() - 1);
+                    true
+                } else {
+                    false
+                }
+            };
+            let stats = super::super::sync_full_graph_embeddings_paced(
+                &graph,
+                &provider,
+                &index,
+                &pace,
+                std::time::Duration::from_millis(1),
+            )
+            .unwrap();
+            assert_eq!(
+                stats.embedded_nodes, 601,
+                "every symbol and the file summary"
+            );
+            let chunks = 601_usize.div_ceil(super::super::BACKGROUND_EMBED_CHUNK);
+            assert!(chunks >= 2);
+            assert_eq!(
+                asked.get(),
+                chunks + 3,
+                "asked before each chunk, again while busy"
+            );
         }
 
         #[test]

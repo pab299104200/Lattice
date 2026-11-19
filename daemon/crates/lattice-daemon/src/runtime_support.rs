@@ -273,6 +273,26 @@ pub(crate) async fn persist_incremental_cache(
     graph_store: &Arc<Mutex<GraphStore>>,
     incremental: IncrementalIndexResult,
 ) -> Option<IncrementalIndexResult> {
+    match persist_incremental_cache_outcome(graph_store, incremental).await {
+        PersistOutcome::Published(incremental) => Some(incremental),
+        PersistOutcome::BaseChanged | PersistOutcome::Failed => None,
+    }
+}
+
+/// How publishing a generation ended.
+pub(crate) enum PersistOutcome {
+    Published(IncrementalIndexResult),
+    /// Built from committed parses whose Git base or source changed before
+    /// publication. A rebuild from worktree sources does not depend on Git
+    /// state and can publish.
+    BaseChanged,
+    Failed,
+}
+
+pub(crate) async fn persist_incremental_cache_outcome(
+    graph_store: &Arc<Mutex<GraphStore>>,
+    incremental: IncrementalIndexResult,
+) -> PersistOutcome {
     let graph_store = Arc::clone(graph_store);
     tokio::task::spawn_blocking(move || {
         if incremental
@@ -283,18 +303,18 @@ pub(crate) async fn persist_incremental_cache(
             tracing::warn!(
                 "A source changed during committed parse reuse; refusing graph publication"
             );
-            return None;
+            return PersistOutcome::BaseChanged;
         }
         if let Some(base) = &incremental.base_authority {
             match base.revalidate() {
                 Ok(true) => {}
                 Ok(false) => {
-                    tracing::warn!("Git materialization changed during base reuse; refusing graph publication");
-                    return None;
+                    tracing::info!("Git state changed during base reuse; rebuilding from worktree sources");
+                    return PersistOutcome::BaseChanged;
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "could not revalidate Git materialization after base reuse; refusing graph publication");
-                    return None;
+                    tracing::warn!(%error, "could not revalidate Git materialization after base reuse; rebuilding from worktree sources");
+                    return PersistOutcome::BaseChanged;
                 }
             }
         }
@@ -322,11 +342,11 @@ pub(crate) async fn persist_incremental_cache(
                         Err(error) => tracing::warn!(%error, "could not revalidate Git base; refusing base manifest publication"),
                     }
                 }
-                Some(incremental)
+                PersistOutcome::Published(incremental)
             },
             Err(error) => {
                 tracing::error!(%error, "Graph and manifest commit failed; keeping previously published generation");
-                None
+                PersistOutcome::Failed
             }
         }
     })
@@ -335,8 +355,7 @@ pub(crate) async fn persist_incremental_cache(
         tracing::error!(%error, "Incremental cache persistence worker failed; keeping the previously published graph");
         error
     })
-    .ok()
-    .flatten()
+    .unwrap_or(PersistOutcome::Failed)
 }
 
 pub(crate) fn build_incremental_index_for_roots(
@@ -1094,6 +1113,29 @@ mod tests {
             .unwrap();
     }
 
+    /// Stage every TypeScript file and commit on top of HEAD, as an agent does.
+    fn commit_next_typescript(root: &Path) {
+        let repository = git2::Repository::open(root).unwrap();
+        let mut index = repository.index().unwrap();
+        index
+            .add_all(["*.ts"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree = repository.find_tree(index.write_tree().unwrap()).unwrap();
+        let parent = repository.head().unwrap().peel_to_commit().unwrap();
+        let signature = git2::Signature::now("Lattice Test", "lattice@example.invalid").unwrap();
+        repository
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "agent",
+                &tree,
+                &[&parent],
+            )
+            .unwrap();
+    }
+
     fn commit_all_typescript(root: &Path) -> git2::Repository {
         let repository = git2::Repository::init(root).unwrap();
         let mut index = repository.index().unwrap();
@@ -1217,6 +1259,76 @@ mod tests {
         assert_eq!(cache.metrics.snapshot().writes, 0);
         assert_eq!(budget.snapshot().reserved_bytes, 0);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Agents commit and stage while Lattice indexes. A generation built from
+    /// committed parses whose Git base moved is refused, and the startup loop
+    /// used to back off and redo the same base-reuse build, which a busy agent
+    /// can keep invalidating. The refusal is now reported as such, so the
+    /// caller rebuilds from worktree sources, which do not depend on Git state.
+    #[tokio::test]
+    async fn a_base_that_moves_during_indexing_is_reported_for_a_source_rebuild() {
+        let fixture = tempfile::tempdir().unwrap();
+        std::fs::write(fixture.path().join("a.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(fixture.path().join("b.ts"), "export const b = 2;\n").unwrap();
+        commit_fixture(fixture.path());
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = ParsedCacheRuntime::open(&cache_dir.path().join("parsed-cache.db")).unwrap();
+        let context = |checkout: &str| BaseReuseContext {
+            repository_id: "fixture-repository".into(),
+            checkout_id: checkout.into(),
+            git_common_dir: fixture.path().join(".git"),
+        };
+        let seed = build_incremental_index_for_roots_with_cache_budgeted_base(
+            &[fixture.path().to_path_buf()],
+            None,
+            HashMap::new(),
+            &cache,
+            None,
+            Some(&context("seed")),
+        )
+        .unwrap();
+        let seed_store = Arc::new(Mutex::new(GraphStore::open_in_memory().unwrap()));
+        assert!(matches!(
+            persist_incremental_cache_outcome(&seed_store, seed).await,
+            PersistOutcome::Published(_)
+        ));
+
+        let reused = build_incremental_index_for_roots_with_cache_budgeted_base(
+            &[fixture.path().to_path_buf()],
+            None,
+            HashMap::new(),
+            &cache,
+            None,
+            Some(&context("agent")),
+        )
+        .unwrap();
+        assert_eq!(reused.parsed_cache.base_manifest_hits, 2);
+        // The agent commits before the generation is published.
+        std::fs::write(fixture.path().join("c.ts"), "export const c = 3;\n").unwrap();
+        commit_next_typescript(fixture.path());
+        let store = Arc::new(Mutex::new(GraphStore::open_in_memory().unwrap()));
+        assert!(matches!(
+            persist_incremental_cache_outcome(&store, reused).await,
+            PersistOutcome::BaseChanged
+        ));
+
+        // Rebuilt from sources, it publishes whatever Git does meanwhile.
+        let rebuilt = build_incremental_index_for_roots_with_cache_budgeted_base(
+            &[fixture.path().to_path_buf()],
+            None,
+            HashMap::new(),
+            &cache,
+            None,
+            None,
+        )
+        .unwrap();
+        std::fs::write(fixture.path().join("d.ts"), "export const d = 4;\n").unwrap();
+        commit_next_typescript(fixture.path());
+        assert!(matches!(
+            persist_incremental_cache_outcome(&store, rebuilt).await,
+            PersistOutcome::Published(_)
+        ));
     }
 
     #[tokio::test]

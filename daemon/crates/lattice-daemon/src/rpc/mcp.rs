@@ -1344,6 +1344,14 @@ impl McpHandler {
                     engine.update_graph_arc(Arc::clone(&new_graph));
                 }
 
+                {
+                    let mut repo_state = repo_state.lock().await;
+                    repo_state.mark_published_epoch(target_epoch);
+                }
+                indexing.store(false, Ordering::Relaxed);
+                // The graph is published; embeddings follow without the
+                // index-work slot, giving way to any index work that starts.
+                drop(index_permit);
                 if background_vector_sync_enabled() {
                     if let (Some(embedding_engine), Some(vector_index)) =
                         (embedding_engine.get(), vector_index.as_ref())
@@ -1351,14 +1359,16 @@ impl McpHandler {
                         let graph_for_sync = Arc::clone(&new_graph);
                         let embedding_for_sync = Arc::clone(embedding_engine);
                         let vector_for_sync = Arc::clone(vector_index);
+                        let index_work_for_sync = Arc::clone(&index_work);
                         let child_work = runtime_work.begin();
-                        let child_permit = Arc::clone(&index_permit);
                         match tokio::task::spawn_blocking(move || {
-                            let (_child_work, _child_permit) = (child_work, child_permit);
-                            crate::vector_sync::sync_full_graph_embeddings(
+                            let _child_work = child_work;
+                            crate::vector_sync::sync_full_graph_embeddings_paced(
                                 &graph_for_sync,
                                 embedding_for_sync.as_ref(),
                                 vector_for_sync.as_ref(),
+                                &|| index_work_for_sync.snapshot().active_jobs > 0,
+                                crate::vector_sync::BACKGROUND_YIELD_POLL,
                             )
                         })
                         .await
@@ -1375,12 +1385,6 @@ impl McpHandler {
                         }
                     }
                 }
-
-                {
-                    let mut repo_state = repo_state.lock().await;
-                    repo_state.mark_published_epoch(target_epoch);
-                }
-                indexing.store(false, Ordering::Relaxed);
                 break;
             }
             refresh_running.store(false, Ordering::Release);
@@ -9689,6 +9693,10 @@ impl McpHandler {
             let mut eng = engine.lock().await;
             eng.update_graph_arc(std::sync::Arc::clone(&new_graph));
             drop(eng);
+            // Answer from the new graph now; embeddings follow without the
+            // index-work slot, giving way to any index work that starts.
+            indexing.store(false, Ordering::Relaxed);
+            drop(index_permit);
 
             if let (Some(embedding_engine), Some(vector_index)) =
                 (embedding_engine.get(), vector_index.as_ref())
@@ -9696,14 +9704,16 @@ impl McpHandler {
                 let graph_for_sync = Arc::clone(&new_graph);
                 let embedding_for_sync = Arc::clone(embedding_engine);
                 let vector_for_sync = Arc::clone(vector_index);
+                let index_work_for_sync = Arc::clone(&index_work);
                 let child_work = runtime_work.begin();
-                let child_permit = Arc::clone(&index_permit);
                 match tokio::task::spawn_blocking(move || {
-                    let (_child_work, _child_permit) = (child_work, child_permit);
-                    crate::vector_sync::sync_full_graph_embeddings(
+                    let _child_work = child_work;
+                    crate::vector_sync::sync_full_graph_embeddings_paced(
                         &graph_for_sync,
                         embedding_for_sync.as_ref(),
                         vector_for_sync.as_ref(),
+                        &|| index_work_for_sync.snapshot().active_jobs > 0,
+                        crate::vector_sync::BACKGROUND_YIELD_POLL,
                     )
                 })
                 .await

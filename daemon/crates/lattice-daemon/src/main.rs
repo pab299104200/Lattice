@@ -80,8 +80,8 @@ use runtime_support::build_incremental_index_for_roots;
 use runtime_support::{
     background_vector_sync_enabled, build_incremental_index_for_roots_with_cache_budgeted_base,
     load_incremental_manifest, max_warm_graph_bytes, max_warm_graph_files,
-    persist_incremental_cache, BaseReuseContext, IncrementalIndexResult, ParsedCacheRuntime,
-    WARM_GRAPH_BYTE_LIMIT_ENV, WARM_GRAPH_FILE_LIMIT_ENV,
+    persist_incremental_cache_outcome, BaseReuseContext, IncrementalIndexResult,
+    ParsedCacheRuntime, PersistOutcome, WARM_GRAPH_BYTE_LIMIT_ENV, WARM_GRAPH_FILE_LIMIT_ENV,
 };
 use watcher_health::WatcherHealth;
 
@@ -547,6 +547,10 @@ pub(crate) async fn build_workspace_runtime(
                 vec![ws_root.clone()]
             };
             let mut cold_index_attempt: u32 = 0;
+            // Committed-parse reuse depends on Git state, which an agent can
+            // change at any moment; once it moves under a build, rebuild from
+            // worktree sources, which publish regardless of Git.
+            let mut reuse_base = true;
             // Cold startup index with bounded exponential-backoff retry. A
             // transient failure (a flaky worker, a persist blocked by a
             // concurrent writer) must not leave the workspace stuck at an empty
@@ -560,7 +564,7 @@ pub(crate) async fn build_workspace_runtime(
                 let roots = roots.clone();
                 let parsed_cache_attempt = parsed_cache_bg.clone();
                 let resource_budget = index_work_bg.resource_budget();
-                let base_reuse_attempt = base_reuse.clone();
+                let base_reuse_attempt = base_reuse.clone().filter(|_| reuse_base);
                 let runtime_guard = runtime_work_bg.begin();
                 let child_permit = Arc::clone(&index_permit);
                 let built = tokio::task::spawn_blocking(move || {
@@ -578,9 +582,19 @@ pub(crate) async fn build_workspace_runtime(
 
                 let retryable_error: String = match built {
                     Ok(Ok(incremental)) => {
-                        match persist_incremental_cache(&graph_store_bg, incremental).await {
-                            Some(incremental) => break 'attempts incremental,
-                            None => "persisting the index generation failed".to_string(),
+                        match persist_incremental_cache_outcome(&graph_store_bg, incremental).await
+                        {
+                            PersistOutcome::Published(incremental) => break 'attempts incremental,
+                            PersistOutcome::BaseChanged if reuse_base => {
+                                reuse_base = false;
+                                continue 'attempts;
+                            }
+                            PersistOutcome::BaseChanged => {
+                                "a source changed during indexing".to_string()
+                            }
+                            PersistOutcome::Failed => {
+                                "persisting the index generation failed".to_string()
+                            }
                         }
                     }
                     Ok(Err(error)) => {
@@ -743,11 +757,14 @@ pub(crate) async fn build_workspace_runtime(
                                 drop(index_permit);
                                 let emb = Arc::clone(&emb);
                                 let workspace = ws_root.display().to_string();
+                                let index_work_for_sync = Arc::clone(&index_work_bg);
                                 let synced = tokio::task::spawn_blocking(move || {
-                                    crate::vector_sync::sync_full_graph_embeddings(
+                                    crate::vector_sync::sync_full_graph_embeddings_paced(
                                         &graph_snapshot,
                                         emb.as_ref(),
                                         index.as_ref(),
+                                        &|| index_work_for_sync.snapshot().active_jobs > 0,
+                                        crate::vector_sync::BACKGROUND_YIELD_POLL,
                                     )
                                 })
                                 .await;
