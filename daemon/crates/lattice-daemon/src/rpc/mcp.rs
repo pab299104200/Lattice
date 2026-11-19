@@ -4084,12 +4084,18 @@ impl McpHandler {
                     answer_confidence(&bundle, &name_ranked, &text_hits, &exact, &query_for_docs);
                 // Not sure: run the search the agent would run next, here,
                 // and return it with what was searched.
+                let top_file = bundle
+                    .symbols
+                    .first()
+                    .map(|symbol| symbol.file.clone())
+                    .or_else(|| bundle.primary_files.first().map(|file| file.file.clone()));
                 let search_fallback = search_fallback_needed(&confidence).then(|| {
                     let found = lattice_core::intelligence::grep_fallback(
                         &exact_files_for_search,
                         &query_for_docs,
                         workspace_source_reader(&exact_root),
                     );
+                    confirm_with_search(&mut confidence, top_file.as_deref(), &found);
                     if let Some(object) = confidence.as_object_mut() {
                         object.insert("fallback".into(), json!(found.command));
                     }
@@ -12771,6 +12777,54 @@ fn answer_confidence(
     })
 }
 
+/// A strong answer must also be confirmed by the independent text search:
+/// the top file has to be in the search's top 3. Otherwise it is weak.
+fn confirm_with_search(
+    confidence: &mut Value,
+    top: Option<&str>,
+    found: &lattice_core::intelligence::GrepFallback,
+) {
+    if confidence["level"].as_str() != Some("strong") {
+        return;
+    }
+    let Some(top) = top else {
+        return;
+    };
+    let rank = found
+        .files
+        .iter()
+        .position(|hit| hit.file == top)
+        .map(|at| at + 1);
+    let reason = confidence["reason"].as_str().unwrap_or("").to_string();
+    let Some(object) = confidence.as_object_mut() else {
+        return;
+    };
+    match rank {
+        Some(rank) if rank <= 3 => {
+            object.insert(
+                "reason".into(),
+                json!(format!("{reason}, and the text search ranks it {rank}")),
+            );
+        }
+        Some(rank) => {
+            object.insert("level".into(), json!("weak"));
+            object.insert(
+                "reason".into(),
+                json!(format!("{reason}, but the text search ranks it {rank}")),
+            );
+        }
+        None => {
+            object.insert("level".into(), json!("weak"));
+            object.insert(
+                "reason".into(),
+                json!(format!(
+                    "{reason}, but it is not in the text search results"
+                )),
+            );
+        }
+    }
+}
+
 /// A grep command for the request's rarest matched words, for answers that
 /// are not sure.
 fn grep_fallback(text_hits: &[lattice_core::intelligence::FileTextHit], query: &str) -> String {
@@ -15881,6 +15935,74 @@ mod tests {
         assert!(value["risks"]
             .as_array()
             .is_some_and(|risks| !risks.is_empty()));
+    }
+
+    /// Three-repo dev sets: "strong" (both rankings agree on the top file)
+    /// was right 37 of 47 times, barely better than "weak" (31 of 45). When
+    /// the independent text search also ranked that file in its top 3 it was
+    /// right 19 of 20; otherwise 18 of 27. Strong now needs all three.
+    #[test]
+    fn strong_needs_the_text_search_to_agree() {
+        use lattice_core::intelligence::{GrepFallback, GrepFileHit};
+        let found = |files: &[&str]| GrepFallback {
+            command: "rg -i -c -e 'x'".to_string(),
+            words: vec!["x".to_string()],
+            files_searched: 10,
+            files: files
+                .iter()
+                .map(|file| GrepFileHit {
+                    file: file.to_string(),
+                    words: vec!["x".to_string()],
+                    matches: 1,
+                    lines: Vec::new(),
+                })
+                .collect(),
+        };
+        let strong = || json!({"level": "strong", "reason": "a.py is in the top 3 by both symbol names and file text"});
+
+        let mut agreed = strong();
+        super::confirm_with_search(&mut agreed, Some("a.py"), &found(&["b.py", "a.py"]));
+        assert_eq!(agreed["level"], "strong", "{agreed}");
+        assert!(
+            agreed["reason"]
+                .as_str()
+                .unwrap()
+                .contains("text search ranks it 2"),
+            "{agreed}"
+        );
+
+        let mut disputed = strong();
+        super::confirm_with_search(
+            &mut disputed,
+            Some("a.py"),
+            &found(&["b.py", "c.py", "d.py", "a.py"]),
+        );
+        assert_eq!(disputed["level"], "weak", "{disputed}");
+        assert!(
+            disputed["reason"]
+                .as_str()
+                .unwrap()
+                .contains("text search ranks it 4"),
+            "{disputed}"
+        );
+
+        let mut missing = strong();
+        super::confirm_with_search(&mut missing, Some("a.py"), &found(&["b.py"]));
+        assert_eq!(missing["level"], "weak");
+        assert!(
+            missing["reason"]
+                .as_str()
+                .unwrap()
+                .contains("not in the text search results"),
+            "{missing}"
+        );
+
+        // Other levels are left alone.
+        for level in ["exact", "weak", "none"] {
+            let mut value = json!({"level": level, "reason": "r"});
+            super::confirm_with_search(&mut value, Some("a.py"), &found(&["a.py"]));
+            assert_eq!(value, json!({"level": level, "reason": "r"}));
+        }
     }
 
     #[test]
