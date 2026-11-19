@@ -80,7 +80,7 @@ use runtime_support::build_incremental_index_for_roots;
 use runtime_support::{
     background_vector_sync_enabled, build_incremental_index_for_roots_with_cache_budgeted_base,
     load_incremental_manifest, max_warm_graph_bytes, max_warm_graph_files,
-    persist_incremental_cache_outcome, BaseReuseContext, IncrementalIndexResult,
+    persist_incremental_cache_checked, validate_incremental_publication, BaseReuseContext,
     ParsedCacheRuntime, PersistOutcome, WARM_GRAPH_BYTE_LIMIT_ENV, WARM_GRAPH_FILE_LIMIT_ENV,
 };
 use watcher_health::WatcherHealth;
@@ -582,19 +582,59 @@ pub(crate) async fn build_workspace_runtime(
 
                 let retryable_error: String = match built {
                     Ok(Ok(incremental)) => {
-                        match persist_incremental_cache_outcome(&graph_store_bg, incremental).await
-                        {
-                            PersistOutcome::Published(incremental) => break 'attempts incremental,
-                            PersistOutcome::BaseChanged if reuse_base => {
+                        let (mut incremental, valid) =
+                            validate_incremental_publication(incremental).await;
+                        if !valid {
+                            if reuse_base {
                                 reuse_base = false;
                                 continue 'attempts;
                             }
-                            PersistOutcome::BaseChanged => {
-                                "a source changed during indexing".to_string()
+                            "a source changed during indexing".to_string()
+                        } else {
+                            // Serve the checked generation from memory now;
+                            // saving it to disk takes about as long as building
+                            // it, and the first query should not wait for that.
+                            index_health_bg.replace_from_report(&incremental.index_report);
+                            {
+                                let parsed_files = std::mem::take(&mut incremental.parsed_files);
+                                let mut idx = indexer_bg.lock().await;
+                                idx.replace_shared_index(
+                                    Arc::clone(&incremental.graph),
+                                    parsed_files,
+                                );
                             }
-                            PersistOutcome::Failed => {
-                                "persisting the index generation failed".to_string()
+                            let new_graph = {
+                                let idx = indexer_bg.lock().await;
+                                idx.graph_arc()
+                            };
+                            let stats = new_graph.stats();
+                            tracing::info!(
+                                "Graph ready for {}: {} nodes, {} edges, {} files",
+                                ws_root.display(),
+                                stats.node_count,
+                                stats.edge_count,
+                                stats.file_count
+                            );
+                            if let Ok(mut graph) = compaction_graph_bg.lock() {
+                                *graph = Arc::clone(&new_graph);
                             }
+                            engine_bg.lock().await.update_graph_arc(new_graph);
+                            let changed_count = incremental.changed_count;
+                            let saving = std::time::Instant::now();
+                            match persist_incremental_cache_checked(&graph_store_bg, incremental, false)
+                                .await
+                            {
+                                PersistOutcome::Published(_) => tracing::info!(
+                                    elapsed_ms = saving.elapsed().as_millis() as u64,
+                                    "Index saved to disk for {}",
+                                    ws_root.display()
+                                ),
+                                PersistOutcome::BaseChanged | PersistOutcome::Failed => tracing::warn!(
+                                    "Index for {} is served from memory but could not be saved; the next start indexes again",
+                                    ws_root.display()
+                                ),
+                            }
+                            break 'attempts changed_count;
                         }
                     }
                     Ok(Err(error)) => {
@@ -634,40 +674,8 @@ pub(crate) async fn build_workspace_runtime(
                     }
                 }
             };
-            let IncrementalIndexResult {
-                graph: incremental_graph,
-                parsed_files,
-                changed_count,
-                index_report,
-                ..
-            } = incremental;
-            index_health_bg.replace_from_report(&index_report);
-            {
-                let mut idx = indexer_bg.lock().await;
-                idx.replace_shared_index(incremental_graph, parsed_files);
-            }
-            let files_indexed = changed_count;
+            let files_indexed = incremental;
             tracing::info!("Indexed {} files total", files_indexed);
-
-            {
-                let new_graph = {
-                    let idx = indexer_bg.lock().await;
-                    idx.graph_arc()
-                };
-                let stats = new_graph.stats();
-                tracing::info!(
-                    "Graph ready for {}: {} nodes, {} edges, {} files",
-                    ws_root.display(),
-                    stats.node_count,
-                    stats.edge_count,
-                    stats.file_count
-                );
-                if let Ok(mut graph) = compaction_graph_bg.lock() {
-                    *graph = Arc::clone(&new_graph);
-                }
-                let mut eng = engine_bg.lock().await;
-                eng.update_graph_arc(new_graph);
-            }
 
             // A successful startup publication is itself a health-fact input,
             // even when no source file changed relative to the warm manifest.
