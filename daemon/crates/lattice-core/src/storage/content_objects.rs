@@ -156,6 +156,100 @@ impl ContentObjectStore {
         Ok(key)
     }
 
+    /// Publish many bodies, returning their keys in order. Equivalent to
+    /// `put` for each, with the same guarantee that every object is durable
+    /// when this returns, but each file's data is written without a full
+    /// device flush and renamed without flushing its directory; each touched
+    /// shard directory and the root are flushed once at the end. On macOS a
+    /// directory `sync` is F_FULLFSYNC, which also flushes the device cache
+    /// holding the file data written before it.
+    pub fn put_batch<'a>(
+        &self,
+        bodies: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<Vec<String>, LatticeError> {
+        let _lock = self
+            .lock(false)?
+            .ok_or_else(|| storage("symbol body maintenance lock unavailable"))?;
+        let mut keys = Vec::new();
+        let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut touched: std::collections::BTreeMap<String, SecureDir> =
+            std::collections::BTreeMap::new();
+        let mut accounting = Vec::new();
+        for body in bodies {
+            let key = format!("{:x}", Sha256::digest(body));
+            if !done.insert(key.clone()) {
+                keys.push(key);
+                continue;
+            }
+            let prefix = key[..2].to_string();
+            let directory = self.managed.create_dir(&prefix).map_err(io_err)?;
+            if directory.metadata(&key).map_err(io_err)?.is_some() {
+                let stored = read_file(&directory, &key)?;
+                self.verify(&key, &stored)?;
+                self.refs.lock().map_err(|_| storage("object reference index lock poisoned"))?
+                    .execute("INSERT OR IGNORE INTO objects(key,bytes,state,staged_name) VALUES(?1,?2,'active',NULL)", params![key,stored.len() as u64])
+                    .map_err(|e| storage(&format!("index existing symbol body: {e}")))?;
+                accounting.push(key.clone());
+                keys.push(key);
+                continue;
+            }
+            let temporary = format!(".{key}.{}.tmp", SEQUENCE.fetch_add(1, Ordering::Relaxed));
+            self.refs.lock().map_err(|_| storage("object reference index lock poisoned"))?
+                .execute("INSERT INTO objects(key,bytes,state,staged_name) VALUES(?1,?2,'staging',?3) ON CONFLICT(key) DO UPDATE SET allocated_bytes=NULL,state='staging',staged_name=excluded.staged_name",params![key,body.len() as u64,temporary])
+                .map_err(sql)?;
+            let mut file = directory.open_new_file(&temporary).map_err(io_err)?;
+            file.write_all(body).map_err(io_err)?;
+            write_file_data(&file).map_err(io_err)?;
+            drop(file);
+            let temporary_meta = directory
+                .metadata(&temporary)
+                .map_err(io_err)?
+                .ok_or_else(|| storage("temporary symbol body disappeared"))?;
+            match directory.rename_to_unsynced(
+                &temporary,
+                &directory,
+                &key,
+                temporary_meta.identity,
+            ) {
+                Ok(()) => {}
+                Err(_) if directory.metadata(&key).map_err(io_err)?.is_some() => {
+                    if let Some(meta) = directory.metadata(&temporary).map_err(io_err)? {
+                        let _ = directory.remove_file(&temporary, meta.identity);
+                    }
+                    let stored = read_file(&directory, &key)?;
+                    self.verify(&key, &stored)?;
+                }
+                Err(error) => return Err(io_err(error)),
+            }
+            touched.entry(prefix).or_insert(directory);
+            accounting.push(key.clone());
+            keys.push(key);
+        }
+        // Durable before indexed as active and before any caller refers to them.
+        for directory in touched.values() {
+            directory.sync().map_err(io_err)?;
+        }
+        if !touched.is_empty() {
+            self.managed.sync().map_err(io_err)?;
+        }
+        let refs = self
+            .refs
+            .lock()
+            .map_err(|_| storage("object reference index lock poisoned"))?;
+        for key in accounting {
+            let directory = self.managed.open_dir(&key[..2]).map_err(io_err)?;
+            let metadata = directory
+                .metadata(&key)
+                .map_err(io_err)?
+                .ok_or_else(|| storage("published body disappeared"))?;
+            refs.execute("INSERT INTO objects(key,bytes,state,staged_name) VALUES(?1,?2,'active',NULL) ON CONFLICT(key) DO UPDATE SET bytes=excluded.bytes,state='active',staged_name=NULL", params![key,metadata.len])
+                .map_err(|e| storage(&format!("index symbol body object: {e}")))?;
+            super::object_accounting::record(&refs, &key, metadata.len, metadata.allocated)
+                .map_err(|error| storage(&error.to_string()))?;
+        }
+        Ok(keys)
+    }
+
     pub fn advance_accounting(
         &self,
         limit: usize,
@@ -509,6 +603,24 @@ fn io_err(e: std::io::Error) -> LatticeError {
     }
     storage(&format!("symbol body object storage failed: {e}"))
 }
+/// Write a file's data to the device without a full cache flush. On macOS
+/// `sync_all` is F_FULLFSYNC (~8 ms); plain `fsync` hands the data to the
+/// device and a later directory F_FULLFSYNC makes it durable. Elsewhere
+/// `sync_all` is the plain flush already.
+fn write_file_data(file: &File) -> std::io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::unix::io::AsRawFd;
+        if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        file.sync_all()
+    }
+}
 fn read_file(directory: &SecureDir, name: &str) -> Result<Vec<u8>, LatticeError> {
     let mut file = directory.open_file(name, false).map_err(io_err)?;
     let mut bytes = Vec::new();
@@ -523,6 +635,54 @@ fn storage(s: &str) -> LatticeError {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    /// agents-py cold index: 22,102 symbol bodies were published one at a
+    /// time, each with three full-device flushes (file, source directory,
+    /// destination directory). macOS F_FULLFSYNC costs ~8 ms, so publishing
+    /// took ~180 of the 190 s. A batch writes each file's data, renames
+    /// without flushing, then flushes each touched directory once: the same
+    /// "durable before referenced" guarantee at one flush per shard.
+    #[test]
+    fn a_batch_publishes_the_same_objects_with_one_flush_per_shard() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ContentObjectStore::open(root.path()).unwrap();
+        let existing = store.put(b"already stored").unwrap();
+        let bodies: Vec<Vec<u8>> = (0..300)
+            .map(|i| format!("body-{}", i % 250).into_bytes())
+            .chain(std::iter::once(b"already stored".to_vec()))
+            .collect();
+        let before = super::super::managed_fs::directory_syncs();
+        let keys = store
+            .put_batch(bodies.iter().map(|body| body.as_slice()))
+            .unwrap();
+        let syncs = super::super::managed_fs::directory_syncs() - before;
+
+        assert_eq!(keys.len(), bodies.len());
+        for (key, body) in keys.iter().zip(&bodies) {
+            assert_eq!(key, &format!("{:x}", Sha256::digest(body)));
+            assert_eq!(store.get(key).unwrap(), *body);
+        }
+        assert_eq!(keys.last(), Some(&existing));
+        let shards: std::collections::BTreeSet<&str> = keys.iter().map(|key| &key[..2]).collect();
+        assert!(
+            syncs <= shards.len() + 1,
+            "{syncs} directory flushes for {} shards and {} objects",
+            shards.len(),
+            bodies.len()
+        );
+        // Published objects are indexed as active, as single puts are.
+        let staging: i64 = store
+            .refs
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM objects WHERE state='staging'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(staging, 0);
+    }
 
     #[test]
     fn object_shard_symlink_escape_is_refused() {

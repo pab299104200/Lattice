@@ -7,6 +7,20 @@
 //! canonicalized or resolved again through the process working directory.
 use serde::{Deserialize, Serialize};
 
+/// Directory flushes issued by `SecureDir::sync` on this thread, for tests
+/// that bound how many full-device flushes an operation costs.
+thread_local! {
+    static DIRECTORY_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn directory_syncs() -> usize {
+    DIRECTORY_SYNCS.with(std::cell::Cell::get)
+}
+
+fn count_directory_sync() {
+    DIRECTORY_SYNCS.with(|count| count.set(count.get() + 1));
+}
+
 /// Identity and mutation stamp for a pinned directory.  Callers persist this
 /// beside an opaque continuation and must restart an inventory when it changes.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -246,6 +260,20 @@ mod platform {
             new_name: &str,
             expected: Identity,
         ) -> io::Result<()> {
+            self.rename_to_unsynced(name, destination, new_name, expected)?;
+            self.sync()?;
+            destination.sync()
+        }
+
+        /// [`Self::rename_to`] without flushing either directory. The caller
+        /// must `sync` both before anything durable refers to `new_name`.
+        pub fn rename_to_unsynced(
+            &self,
+            name: &str,
+            destination: &SecureDir,
+            new_name: &str,
+            expected: Identity,
+        ) -> io::Result<()> {
             let source = self
                 .metadata(name)?
                 .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
@@ -293,8 +321,7 @@ mod platform {
                     "managed entry identity changed during rename; reclamation refused",
                 ));
             }
-            self.sync()?;
-            destination.sync()
+            Ok(())
         }
 
         pub fn replace_from(
@@ -615,6 +642,7 @@ mod platform {
         }
 
         pub fn sync(&self) -> io::Result<()> {
+            super::count_directory_sync();
             self.file.sync_all()
         }
         pub fn identity(&self) -> io::Result<Identity> {
@@ -939,6 +967,16 @@ mod platform {
             }
             self.rename(name, dest, new, expected, false)
         }
+        /// Windows renames flush through `MoveFileEx`; same as `rename_to`.
+        pub fn rename_to_unsynced(
+            &self,
+            name: &str,
+            dest: &Self,
+            new: &str,
+            expected: Identity,
+        ) -> io::Result<()> {
+            self.rename_to(name, dest, new, expected)
+        }
         pub fn replace_from(
             &self,
             name: &str,
@@ -1096,6 +1134,7 @@ mod platform {
         }
 
         pub fn sync(&self) -> io::Result<()> {
+            super::count_directory_sync();
             unsafe {
                 if FlushFileBuffers(self.file.as_raw_handle() as HANDLE) == 0 {
                     return Err(io::Error::last_os_error());
