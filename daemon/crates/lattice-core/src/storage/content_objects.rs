@@ -170,64 +170,79 @@ impl ContentObjectStore {
         let _lock = self
             .lock(false)?
             .ok_or_else(|| storage("symbol body maintenance lock unavailable"))?;
+        // Classify first, so the index is written in two transactions rather
+        // than three autocommits per object.
         let mut keys = Vec::new();
-        let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut touched: std::collections::BTreeMap<String, SecureDir> =
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut existing: Vec<(String, u64)> = Vec::new();
+        let mut fresh: Vec<(String, &'a [u8], String)> = Vec::new();
+        let mut shards: std::collections::BTreeMap<String, SecureDir> =
             std::collections::BTreeMap::new();
-        let mut accounting = Vec::new();
         for body in bodies {
             let key = format!("{:x}", Sha256::digest(body));
-            if !done.insert(key.clone()) {
-                keys.push(key);
+            keys.push(key.clone());
+            if !seen.insert(key.clone()) {
                 continue;
             }
             let prefix = key[..2].to_string();
-            let directory = self.managed.create_dir(&prefix).map_err(io_err)?;
-            if directory.metadata(&key).map_err(io_err)?.is_some() {
-                let stored = read_file(&directory, &key)?;
-                self.verify(&key, &stored)?;
-                self.refs.lock().map_err(|_| storage("object reference index lock poisoned"))?
-                    .execute("INSERT OR IGNORE INTO objects(key,bytes,state,staged_name) VALUES(?1,?2,'active',NULL)", params![key,stored.len() as u64])
-                    .map_err(|e| storage(&format!("index existing symbol body: {e}")))?;
-                accounting.push(key.clone());
-                keys.push(key);
-                continue;
+            if !shards.contains_key(&prefix) {
+                let directory = self.managed.create_dir(&prefix).map_err(io_err)?;
+                shards.insert(prefix.clone(), directory);
             }
-            let temporary = format!(".{key}.{}.tmp", SEQUENCE.fetch_add(1, Ordering::Relaxed));
-            self.refs.lock().map_err(|_| storage("object reference index lock poisoned"))?
-                .execute("INSERT INTO objects(key,bytes,state,staged_name) VALUES(?1,?2,'staging',?3) ON CONFLICT(key) DO UPDATE SET allocated_bytes=NULL,state='staging',staged_name=excluded.staged_name",params![key,body.len() as u64,temporary])
-                .map_err(sql)?;
-            let mut file = directory.open_new_file(&temporary).map_err(io_err)?;
+            let directory = &shards[&prefix];
+            if directory.metadata(&key).map_err(io_err)?.is_some() {
+                let stored = read_file(directory, &key)?;
+                self.verify(&key, &stored)?;
+                existing.push((key, stored.len() as u64));
+            } else {
+                let temporary = format!(".{key}.{}.tmp", SEQUENCE.fetch_add(1, Ordering::Relaxed));
+                fresh.push((key, body, temporary));
+            }
+        }
+        {
+            let refs = self
+                .refs
+                .lock()
+                .map_err(|_| storage("object reference index lock poisoned"))?;
+            let tx = refs.unchecked_transaction().map_err(sql)?;
+            for (key, bytes) in &existing {
+                tx.execute("INSERT OR IGNORE INTO objects(key,bytes,state,staged_name) VALUES(?1,?2,'active',NULL)", params![key, bytes])
+                    .map_err(|e| storage(&format!("index existing symbol body: {e}")))?;
+            }
+            for (key, body, temporary) in &fresh {
+                tx.execute("INSERT INTO objects(key,bytes,state,staged_name) VALUES(?1,?2,'staging',?3) ON CONFLICT(key) DO UPDATE SET allocated_bytes=NULL,state='staging',staged_name=excluded.staged_name",params![key,body.len() as u64,temporary])
+                    .map_err(sql)?;
+            }
+            tx.commit().map_err(sql)?;
+        }
+        let mut touched: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (key, body, temporary) in &fresh {
+            let prefix = &key[..2];
+            let directory = &shards[prefix];
+            let mut file = directory.open_new_file(temporary).map_err(io_err)?;
             file.write_all(body).map_err(io_err)?;
             write_file_data(&file).map_err(io_err)?;
             drop(file);
             let temporary_meta = directory
-                .metadata(&temporary)
+                .metadata(temporary)
                 .map_err(io_err)?
                 .ok_or_else(|| storage("temporary symbol body disappeared"))?;
-            match directory.rename_to_unsynced(
-                &temporary,
-                &directory,
-                &key,
-                temporary_meta.identity,
-            ) {
+            match directory.rename_to_unsynced(temporary, directory, key, temporary_meta.identity) {
                 Ok(()) => {}
-                Err(_) if directory.metadata(&key).map_err(io_err)?.is_some() => {
-                    if let Some(meta) = directory.metadata(&temporary).map_err(io_err)? {
-                        let _ = directory.remove_file(&temporary, meta.identity);
+                Err(_) if directory.metadata(key).map_err(io_err)?.is_some() => {
+                    if let Some(meta) = directory.metadata(temporary).map_err(io_err)? {
+                        let _ = directory.remove_file(temporary, meta.identity);
                     }
-                    let stored = read_file(&directory, &key)?;
-                    self.verify(&key, &stored)?;
+                    let stored = read_file(directory, key)?;
+                    self.verify(key, &stored)?;
                 }
                 Err(error) => return Err(io_err(error)),
             }
-            touched.entry(prefix).or_insert(directory);
-            accounting.push(key.clone());
-            keys.push(key);
+            touched.insert(prefix.to_string());
         }
         // Durable before indexed as active and before any caller refers to them.
-        for directory in touched.values() {
-            directory.sync().map_err(io_err)?;
+        for prefix in &touched {
+            shards[prefix].sync().map_err(io_err)?;
         }
         if !touched.is_empty() {
             self.managed.sync().map_err(io_err)?;
@@ -236,17 +251,22 @@ impl ContentObjectStore {
             .refs
             .lock()
             .map_err(|_| storage("object reference index lock poisoned"))?;
-        for key in accounting {
-            let directory = self.managed.open_dir(&key[..2]).map_err(io_err)?;
-            let metadata = directory
-                .metadata(&key)
+        let tx = refs.unchecked_transaction().map_err(sql)?;
+        for key in existing
+            .iter()
+            .map(|(key, _)| key)
+            .chain(fresh.iter().map(|(key, _, _)| key))
+        {
+            let metadata = shards[&key[..2]]
+                .metadata(key)
                 .map_err(io_err)?
                 .ok_or_else(|| storage("published body disappeared"))?;
-            refs.execute("INSERT INTO objects(key,bytes,state,staged_name) VALUES(?1,?2,'active',NULL) ON CONFLICT(key) DO UPDATE SET bytes=excluded.bytes,state='active',staged_name=NULL", params![key,metadata.len])
+            tx.execute("INSERT INTO objects(key,bytes,state,staged_name) VALUES(?1,?2,'active',NULL) ON CONFLICT(key) DO UPDATE SET bytes=excluded.bytes,state='active',staged_name=NULL", params![key,metadata.len])
                 .map_err(|e| storage(&format!("index symbol body object: {e}")))?;
-            super::object_accounting::record(&refs, &key, metadata.len, metadata.allocated)
+            super::object_accounting::record(&tx, key, metadata.len, metadata.allocated)
                 .map_err(|error| storage(&error.to_string()))?;
         }
+        tx.commit().map_err(sql)?;
         Ok(keys)
     }
 
