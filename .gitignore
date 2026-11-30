@@ -12,8 +12,10 @@ extension/*.vsix
 .vscode/
 .idea/
 
-# Assistant / local client config
+# Assistant / local client config (machine-specific paths; written by `lattice install`)
 .claude/
+.codex/
+*.empty-file-backup
 CLAUDE.md
 AGENTS.md
 .mcp.json
