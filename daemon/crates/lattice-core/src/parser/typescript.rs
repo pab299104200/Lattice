@@ -148,8 +148,9 @@ pub fn parse(
     let mut parser = Parser::new();
 
     let ts_language = match language {
-        Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+        Language::TypeScript | Language::JavaScript => {
+            super::tree_sitter_language(language, file_path).expect("TS/JS grammars are vendored")
+        }
         _ => {
             return Err(LatticeError::Parse {
                 file: file_path.to_string(),

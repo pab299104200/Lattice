@@ -424,6 +424,12 @@ impl UsearchVectorIndex {
 }
 
 impl VectorIndex for UsearchVectorIndex {
+    fn stored_file_counts(
+        &self,
+    ) -> Result<Option<std::collections::BTreeMap<String, usize>>, LatticeError> {
+        self.store.file_vector_counts().map(Some)
+    }
+
     fn begin_publication(
         &self,
     ) -> Result<Box<dyn super::vector_index::VectorPublicationLease + '_>, LatticeError> {

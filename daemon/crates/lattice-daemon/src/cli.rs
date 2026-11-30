@@ -23,7 +23,6 @@ use crate::install::{
 };
 use crate::proxy::daemon_addr;
 use crate::transport::{self, ClientKind, ProxyRequest};
-use lattice_core::embeddings::{install_shared_embedding_model, EmbeddingModelInstallStatus};
 use lattice_core::health::backtest::replay::{
     replay_repository_streaming, repository_name, ReplayLimits,
 };
@@ -33,7 +32,10 @@ use lattice_core::metrics::{
     report_exit_code, MetricScope, RegressionReport, ReportInput, SuccessCriteriaThresholds,
 };
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longer than the daemon's bounded wait for a workspace load in progress
+/// (`DEFAULT_BOOTSTRAP_WAIT_SECS`), so a query sent during a reload gets its
+/// answer rather than a client-side timeout.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(35);
 const INSTALL_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 const EXPECTED_MCP_TOOL_COUNT: usize = 8;
 
@@ -100,7 +102,7 @@ pub(crate) fn run_usage_or_error() -> i32 {
 }
 
 fn usage() -> &'static str {
-    "Usage: lattice <command> [options]\n\nCommands:\n  context\n  prepare_change\n  impact\n  search\n  diagnose\n  remember\n  recall\n  status\n  metrics [--memory|--health]\n  health-backtest [--json] [--regression] [--output <path>] [--repo <path>]…\n  install [all|mcp|claude-code|codex] [--workspace <path>] [--enforce|--no-enforce] [--verify] [--with-embeddings]\n  doctor\n  memory-migrate\n  storage status|cache plan|cache apply|backup|restore|relocate|historical plan|historical apply\n\nRuntime modes (explicit only):\n  --daemon\n  --stdio"
+    "Usage: lattice <command> [options]\n\nCommands:\n  context\n  prepare_change\n  impact\n  search\n  diagnose\n  remember\n  recall\n  status\n  metrics [--memory|--health]\n  health-backtest [--json] [--regression] [--output <path>] [--repo <path>]…\n  install [all|mcp|claude-code|codex] [--workspace <path>] [--enforce|--no-enforce] [--verify] [--with-embeddings|--no-embeddings]\n  doctor\n  memory-migrate\n  storage status|cache plan|cache apply|backup|restore|relocate|historical plan|historical apply\n\nRuntime modes (explicit only):\n  --daemon\n  --stdio"
 }
 
 pub(crate) async fn run_from_env() -> i32 {
@@ -159,6 +161,8 @@ struct InstallCommand {
     workspaces: Vec<PathBuf>,
     verify: bool,
     with_embeddings: bool,
+    /// `--no-embeddings`: do not ask about semantic search.
+    no_embeddings: bool,
     /// `Some` records the mode in the workspace policy. `None` keeps whatever
     /// the policy already says, so a plain rerun never changes the mode.
     enforce: Option<bool>,
@@ -172,12 +176,24 @@ struct InstallRuntime {
 
 fn run_install_command(args: Vec<String>) -> i32 {
     let result = (|| {
+        use crate::install_semantic::{semantic_search_step, SemanticChoice, SystemSemanticSetup};
         if is_embeddings_only_install(&args) {
-            return install_embeddings_message();
+            return semantic_search_step(SemanticChoice::Install, &SystemSemanticSetup);
         }
         let command = parse_install_command(args)?;
         let runtime = resolve_install_runtime()?;
-        run_install_command_with(command, &runtime)
+        let choice = if command.with_embeddings {
+            SemanticChoice::Install
+        } else if command.no_embeddings {
+            SemanticChoice::Skip
+        } else {
+            SemanticChoice::Ask
+        };
+        let installed = run_install_command_with(command, &runtime)?;
+        // After the configuration is written: a declined or failed download
+        // never leaves the integration half-installed.
+        let semantic = semantic_search_step(choice, &SystemSemanticSetup)?;
+        Ok(format!("{installed}\n{semantic}"))
     })();
     match result {
         Ok(message) => {
@@ -195,20 +211,6 @@ fn is_embeddings_only_install(args: &[String]) -> bool {
     args.len() == 3 && args.get(2).map(String::as_str) == Some("--with-embeddings")
 }
 
-fn install_embeddings_message() -> Result<String> {
-    let status = install_shared_embedding_model()?;
-    Ok(match status {
-        EmbeddingModelInstallStatus::Installed(path) => format!(
-            "installed checksum-verified shared embedding model at {}",
-            path.display()
-        ),
-        EmbeddingModelInstallStatus::AlreadyInstalled(path) => format!(
-            "shared checksum-verified embedding model is already installed at {}",
-            path.display()
-        ),
-    })
-}
-
 fn parse_install_command(args: Vec<String>) -> Result<InstallCommand> {
     let explicit_target = args.get(2).filter(|value| !value.starts_with('-'));
     let target = explicit_target
@@ -218,12 +220,14 @@ fn parse_install_command(args: Vec<String>) -> Result<InstallCommand> {
     let mut workspaces = Vec::new();
     let mut verify = false;
     let mut with_embeddings = false;
+    let mut no_embeddings = false;
     let mut enforce = None;
     let mut index = if explicit_target.is_some() { 3 } else { 2 };
     while index < args.len() {
         match args[index].as_str() {
             "--verify" => verify = true,
             "--with-embeddings" => with_embeddings = true,
+            "--no-embeddings" => no_embeddings = true,
             flag @ ("--enforce" | "--no-enforce") => {
                 let requested = flag == "--enforce";
                 if enforce.is_some_and(|previous| previous != requested) {
@@ -241,6 +245,11 @@ fn parse_install_command(args: Vec<String>) -> Result<InstallCommand> {
             argument => return Err(anyhow!("unknown install argument `{argument}`")),
         }
         index += 1;
+    }
+    if with_embeddings && no_embeddings {
+        return Err(anyhow!(
+            "--with-embeddings and --no-embeddings cannot be combined"
+        ));
     }
     if workspaces.is_empty() {
         workspaces.push(detect_workspace_root()?);
@@ -261,6 +270,7 @@ fn parse_install_command(args: Vec<String>) -> Result<InstallCommand> {
         workspaces,
         verify,
         with_embeddings,
+        no_embeddings,
         enforce,
     })
 }
@@ -336,11 +346,6 @@ fn stable_asset_root(executable: &Path) -> Result<PathBuf> {
 }
 
 fn run_install_command_with(command: InstallCommand, runtime: &InstallRuntime) -> Result<String> {
-    let embedding_message = if command.with_embeddings {
-        Some(install_embeddings_message()?)
-    } else {
-        None
-    };
     let config_workspace = command
         .workspaces
         .first()
@@ -382,9 +387,6 @@ fn run_install_command_with(command: InstallCommand, runtime: &InstallRuntime) -
             message.push_str(&format!("\n  {mode_message}"));
         }
         message.push_str("\nRestart/reconnect agent clients to load the configuration. Codex project configuration requires a trusted project; client trust and approval settings are unchanged.");
-        if let Some(embedding_message) = embedding_message {
-            message.push_str(&format!("\n{embedding_message}"));
-        }
         return Ok(message);
     }
     let config_path = command.target.config_path(config_workspace);
@@ -424,10 +426,7 @@ fn run_install_command_with(command: InstallCommand, runtime: &InstallRuntime) -
         Some(mode_message) => format!("{installed}\n{mode_message}"),
         None => installed,
     };
-    Ok(match embedding_message {
-        Some(message) => format!("{installed}\n{message}"),
-        None => installed,
-    })
+    Ok(installed)
 }
 
 fn read_install_config(path: &Path) -> Result<Value> {
@@ -2609,6 +2608,17 @@ mod tests {
         assert_eq!(outcome.arguments["summary"], "Build failed");
     }
 
+    /// A tool call arriving while the daemon reloads a workspace waits up to
+    /// the bootstrap wait; the CLI must not give up first and report a
+    /// timeout for an answer that was seconds away.
+    #[test]
+    fn default_cli_timeout_outlasts_the_daemon_load_wait() {
+        assert!(
+            super::DEFAULT_TIMEOUT
+                > std::time::Duration::from_secs(crate::rpc::mcp::DEFAULT_BOOTSTRAP_WAIT_SECS)
+        );
+    }
+
     use super::*;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -3084,6 +3094,7 @@ mod tests {
             workspaces: vec![workspace.clone()],
             verify: true,
             with_embeddings: false,
+            no_embeddings: false,
             enforce: None,
         };
 
@@ -3116,6 +3127,7 @@ mod tests {
             workspaces: vec![workspace.clone()],
             verify: true,
             with_embeddings: false,
+            no_embeddings: false,
             enforce: None,
         };
 
@@ -3323,6 +3335,7 @@ mod tests {
                     workspaces: vec![workspace.clone()],
                     verify: false,
                     with_embeddings: false,
+                    no_embeddings: false,
                     enforce,
                 },
                 &runtime,
@@ -3383,6 +3396,7 @@ mod tests {
                     workspaces: vec![workspace.clone()],
                     verify: false,
                     with_embeddings: false,
+                    no_embeddings: false,
                     enforce,
                 },
                 &runtime,

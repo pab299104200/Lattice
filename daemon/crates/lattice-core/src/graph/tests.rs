@@ -609,3 +609,100 @@ fn test_find_call_paths_disconnected() {
     let paths = graph.find_call_paths(&id_a, &id_b, 5, 10);
     assert!(paths.is_empty());
 }
+
+/// agents-py: two daemon starts over the same files built graphs with 77,986
+/// and 77,988 edges, and `prepare_change` returned different files for the
+/// same request. Files arrive in parse-completion order, and a reference with
+/// no same-file match resolves to the first global symbol of that name. The
+/// graph must not depend on arrival order.
+#[test]
+fn the_graph_does_not_depend_on_the_order_files_arrive_in() {
+    use crate::graph::builder::GraphBuilder;
+    use crate::parser::parse_file;
+    let sources = [
+        ("src/a/config.py", "def load():\n    return 1\n"),
+        ("src/b/config.py", "def load():\n    return 2\n"),
+        (
+            "src/app.py",
+            "def start():\n    load()\n    return 0\n\nclass Runner:\n    def run(self):\n        start()\n",
+        ),
+        ("docs/guide.md", "# Guide\n\nCall `load` then `start`.\n"),
+    ];
+    let build = |order: &[usize]| {
+        let mut builder = GraphBuilder::new();
+        for &index in order {
+            let (path, source) = sources[index];
+            builder.add_file(parse_file(path, source).unwrap());
+        }
+        builder.build()
+    };
+    let describe = |graph: &CodeGraph| {
+        let nodes: Vec<String> = graph
+            .all_nodes()
+            .iter()
+            .map(|n| format!("{}:{}:{}", n.file, n.name, n.line))
+            .collect();
+        let mut edges: Vec<String> = graph
+            .all_edges()
+            .iter()
+            .map(|(from, to, kind)| {
+                format!(
+                    "{}:{} -{}-> {}:{}",
+                    from.file,
+                    from.name,
+                    kind.short_code(),
+                    to.file,
+                    to.name
+                )
+            })
+            .collect();
+        edges.sort();
+        (nodes, edges)
+    };
+    let forward = describe(&build(&[0, 1, 2, 3]));
+    let reversed = describe(&build(&[3, 2, 1, 0]));
+    assert_eq!(forward, reversed);
+}
+
+/// agents-py: building the same 1,560 files gave a different edge list on
+/// every run. A Markdown link by bare name (`[x](index)`) matched the first
+/// file with that stem in hash-map order; agents-py has `index.md` under
+/// docs/, docs/ja/, docs/ko/ and docs/zh/. The nearest file must win, every
+/// time.
+#[test]
+fn a_link_by_bare_name_resolves_to_the_nearest_file_every_time() {
+    use crate::graph::builder::GraphBuilder;
+    use crate::parser::parse_file;
+    let index = "# Index\n\nOverview.\n";
+    let guide = "# Guide\n\nSee [the index](index) first.\n";
+    for _ in 0..20 {
+        let mut builder = GraphBuilder::new();
+        for dir in ["docs", "docs/ja", "docs/ko", "docs/zh"] {
+            builder.add_file(parse_file(&format!("{dir}/index.md"), index).unwrap());
+        }
+        builder.add_file(parse_file("docs/ko/sessions/guide.md", guide).unwrap());
+        builder.add_file(parse_file("docs/sessions/guide.md", guide).unwrap());
+        let graph = builder.build();
+        let mut links: Vec<(String, String)> = graph
+            .all_edges()
+            .iter()
+            .filter(|(_, _, kind)| *kind == EdgeKind::LinksTo)
+            .map(|(from, to, _)| (from.file.clone(), to.file.clone()))
+            .collect();
+        links.sort();
+        links.dedup();
+        assert_eq!(
+            links,
+            vec![
+                (
+                    "docs/ko/sessions/guide.md".to_string(),
+                    "docs/ko/index.md".to_string()
+                ),
+                (
+                    "docs/sessions/guide.md".to_string(),
+                    "docs/index.md".to_string()
+                ),
+            ]
+        );
+    }
+}

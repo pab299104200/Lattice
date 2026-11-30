@@ -345,6 +345,11 @@ pub trait EmbeddingProvider: Send + Sync {
     ) -> Result<()> {
         Ok(())
     }
+    /// The membership last published for this checkout (vector id -> object
+    /// key), or `None` when the provider does not record one.
+    fn published_membership(&self) -> Result<Option<BTreeMap<String, String>>> {
+        Ok(None)
+    }
 }
 
 impl EmbeddingProvider for EmbeddingEngine {
@@ -430,6 +435,9 @@ impl EmbeddingProvider for CachedEmbeddingEngine {
                 .update_checkout_membership(&self.checkout_id, remove_prefixes, members)
         }
     }
+    fn published_membership(&self) -> Result<Option<BTreeMap<String, String>>> {
+        Ok(Some(self.cache.checkout_membership(&self.checkout_id)?))
+    }
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
@@ -488,7 +496,7 @@ fn initialize_onnx_runtime_with(
 ) -> Result<()> {
     loader(runtime_path).map_err(|error| {
         anyhow::anyhow!(
-            "ONNX Runtime is unavailable at `{}`: {}; semantic retrieval is disabled and lexical retrieval remains available. Install a compatible ONNX Runtime library beside the lattice executable or set ORT_DYLIB_PATH to its absolute path",
+            "ONNX Runtime is unavailable at `{}`: {}; semantic retrieval is disabled and lexical retrieval remains available. Run `lattice install --with-embeddings`, or place a compatible ONNX Runtime library beside the lattice executable, or set ORT_DYLIB_PATH to its absolute path",
             runtime_path.display(),
             bounded_error(&error)
         )
@@ -507,12 +515,7 @@ fn onnx_runtime_library_path() -> Result<PathBuf> {
         return validate_onnx_runtime_library(path);
     }
 
-    #[cfg(target_os = "windows")]
-    let default_name = "onnxruntime.dll";
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
-    let default_name = "libonnxruntime.so";
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    let default_name = "libonnxruntime.dylib";
+    let default_name = super::onnx_runtime::ONNX_RUNTIME_LIBRARY_NAME;
 
     let executable = std::env::current_exe()
         .context("resolve the lattice executable while locating ONNX Runtime")?;
@@ -522,7 +525,21 @@ fn onnx_runtime_library_path() -> Result<PathBuf> {
             executable.display()
         )
     })?;
-    validate_onnx_runtime_library(executable_dir.join(default_name))
+    let beside = executable_dir.join(default_name);
+    if !beside.exists() {
+        // Installed by `lattice install --with-embeddings`.
+        if let Some(shared) = super::onnx_runtime::shared_onnx_runtime_library() {
+            return Ok(shared);
+        }
+    }
+    validate_onnx_runtime_library(beside)
+}
+
+/// Whether an ONNX Runtime library can be found, as the daemon looks for it:
+/// `ORT_DYLIB_PATH`, beside the executable, then the shared install. Does not
+/// load it.
+pub fn onnx_runtime_available() -> bool {
+    onnx_runtime_library_path().is_ok()
 }
 
 fn validate_onnx_runtime_library(path: PathBuf) -> Result<PathBuf> {
@@ -533,7 +550,7 @@ fn validate_onnx_runtime_library(path: PathBuf) -> Result<PathBuf> {
             path.display()
         ),
         Err(error) => anyhow::bail!(
-            "ONNX Runtime is unavailable at `{}`: {}; semantic retrieval is disabled and lexical retrieval remains available. Install a compatible ONNX Runtime library beside the lattice executable or set ORT_DYLIB_PATH to its absolute path",
+            "ONNX Runtime is unavailable at `{}`: {}; semantic retrieval is disabled and lexical retrieval remains available. Run `lattice install --with-embeddings`, or place a compatible ONNX Runtime library beside the lattice executable, or set ORT_DYLIB_PATH to its absolute path",
             path.display(),
             bounded_error(&error.to_string())
         ),

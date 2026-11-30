@@ -1,16 +1,22 @@
 pub mod engine;
 pub mod object_cache;
+pub mod onnx_runtime;
 pub mod subprocess_protocol;
 
 #[cfg(test)]
 mod tests;
 
+pub use engine::onnx_runtime_available;
 pub use engine::{
     embedding_runtime_status, CachedEmbeddingEngine, EmbeddingEngine, EmbeddingProvider,
     EmbeddingRuntimeStatus, EMBEDDING_NORMALIZATION_VERSION, EMBEDDING_PREPROCESSING_VERSION,
 };
 pub use object_cache::{
     EmbeddingCacheStats, EmbeddingGcReport, EmbeddingIdentity, EmbeddingObjectCache,
+};
+pub use onnx_runtime::{
+    install_shared_onnx_runtime, platform_onnx_runtime_asset, shared_onnx_runtime_library,
+    OnnxRuntimeInstallStatus, ONNX_RUNTIME_VERSION,
 };
 pub use subprocess_protocol::{
     decode_request, decode_response, encode_request, encode_response, EmbedRequest, EmbedResponse,

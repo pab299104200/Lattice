@@ -63,6 +63,22 @@ struct ObservedCheckoutHead {
     target: HeadTarget,
 }
 
+/// What changed in the checkout's HEAD since the last observation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HeadTransition {
+    /// HEAD points somewhere else (a commit, a branch switch).
+    changed: bool,
+    /// A different branch is checked out (or HEAD was attached or detached).
+    branch_changed: bool,
+}
+
+/// Commits HEAD moved between on the same branch, when both resolve.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct HeadMove {
+    from: Option<String>,
+    to: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HeadTarget {
     Unborn,
@@ -111,6 +127,8 @@ pub struct FileWatcher {
     /// shared repo-state tracker.  It is updated only after a successful Git
     /// read, so transient rebase/checkout writes cannot manufacture an epoch.
     observed_head: Arc<Mutex<Option<ObservedCheckoutHead>>>,
+    /// The commits of the last same-branch HEAD move `observe_head_transition` saw.
+    last_head_move: Arc<Mutex<HeadMove>>,
     #[cfg(test)]
     forced_watch_failure: Option<String>,
     #[cfg(test)]
@@ -168,6 +186,7 @@ impl FileWatcher {
             source_snapshot: StdMutex::new(HashMap::new()),
             pending_source_snapshot: StdMutex::new(HashMap::new()),
             observed_head: Arc::new(Mutex::new(None)),
+            last_head_move: Arc::new(Mutex::new(HeadMove::default())),
             #[cfg(test)]
             forced_watch_failure: None,
             #[cfg(test)]
@@ -456,6 +475,9 @@ impl FileWatcher {
                     if changed_paths.contains(&path) {
                         continue;
                     }
+                    if let Some(file) = self.pending_key(&path) {
+                        self.index_health.mark_pending([file]);
+                    }
                     changed_paths.push(path);
                     #[cfg(test)]
                     self.observed_source_event_count
@@ -592,16 +614,53 @@ impl FileWatcher {
                     }))
     }
 
+    /// Index a batch, then stop reporting its files as pending.
     async fn process_changes(&self, paths: Vec<PathBuf>) {
+        let pending: Vec<String> = paths
+            .iter()
+            .filter_map(|path| self.pending_key(path))
+            .collect();
+        self.process_changes_now(paths).await;
+        self.index_health.clear_pending(&pending);
+    }
+
+    /// The workspace-relative path answers name a pending file by.
+    fn pending_key(&self, path: &Path) -> Option<String> {
+        let relative = path.strip_prefix(&self.workspace_root).ok()?;
+        Some(relative.to_string_lossy().replace('\\', "/"))
+    }
+
+    async fn process_changes_now(&self, paths: Vec<PathBuf>) {
         self.index_readiness.wait().await;
-        let changes = self.classify_changes(paths).await;
+        let mut changes = self.classify_changes(paths).await;
         let source_snapshot_paths = changes.source_paths.clone();
         self.record_observed_edits(&changes.source_paths);
-        let head_changed = if changes.has_owned_git_state {
+        // Only a branch switch invalidates the workspace. A commit, amend or
+        // reset on the checked-out branch moves HEAD's target: the files
+        // between the two commits are reindexed like saved edits. For a commit
+        // of already-saved edits that re-reads unchanged files; for a reset it
+        // picks up what changed on disk. Agents commit constantly, and must
+        // not see "indexing" after each commit.
+        let transition = if changes.has_owned_git_state {
             self.observe_head_transition().await
         } else {
-            false
+            HeadTransition::default()
         };
+        let head_changed = transition.branch_changed;
+        if transition.changed && !transition.branch_changed {
+            let head_move = self.last_head_move.lock().await.clone();
+            if let (Some(from), Some(to)) = (head_move.from, head_move.to) {
+                let observed = self.observed_head.lock().await.clone();
+                for path in paths_changed_between(&self.workspace_root, &from, &to) {
+                    if classify_path(&self.workspace_root, observed.as_ref(), &path)
+                        == PathClassification::Source
+                        && !changes.source_paths.contains(&path)
+                    {
+                        changes.source_paths.push(path);
+                    }
+                }
+            }
+        }
         let requires_workspace_invalidation =
             changes.source_paths.len() >= WORKSPACE_INVALIDATION_BATCH_THRESHOLD || head_changed;
         let target_epoch = if requires_workspace_invalidation {
@@ -873,7 +932,7 @@ impl FileWatcher {
         }
     }
 
-    async fn observe_head_transition(&self) -> bool {
+    async fn observe_head_transition(&self) -> HeadTransition {
         let mut retries = 0;
         let current = loop {
             if let Some(current) = self.read_current_checkout_head() {
@@ -890,7 +949,7 @@ impl FileWatcher {
                     "{reason}; retaining last baseline"
                 );
                 self.watcher_health.mark_git_state_unknown(reason, retries);
-                return false;
+                return HeadTransition::default();
             }
             retries += 1;
             tokio::time::sleep(GIT_HEAD_RETRY_DELAY).await;
@@ -900,12 +959,28 @@ impl FileWatcher {
         let changed = observed
             .as_ref()
             .is_some_and(|previous| previous != &current);
+        let branch_changed = observed
+            .as_ref()
+            .is_some_and(|previous| previous.ref_name != current.ref_name);
+        let head_move = match (observed.as_ref().map(|p| &p.target), &current.target) {
+            (Some(HeadTarget::Resolved(from)), HeadTarget::Resolved(to)) if from != to => {
+                HeadMove {
+                    from: Some(from.clone()),
+                    to: Some(to.clone()),
+                }
+            }
+            _ => HeadMove::default(),
+        };
+        *self.last_head_move.lock().await = head_move;
         if changed {
             self.request_git_intelligence_refresh(&current);
         }
         *observed = Some(current);
         self.watcher_health.mark_git_state_healthy();
-        changed
+        HeadTransition {
+            changed,
+            branch_changed,
+        }
     }
 
     fn read_current_checkout_head(&self) -> Option<ObservedCheckoutHead> {
@@ -1295,6 +1370,51 @@ fn checkout_git_relative_path(workspace_root: &Path, path: &Path) -> Option<Stri
         })
 }
 
+/// Workspace files that differ between two commits, as absolute paths.
+/// Empty when either commit cannot be read (a race with Git writing objects,
+/// a shallow clone): saved edits are still reported by file events.
+fn paths_changed_between(workspace_root: &Path, from: &str, to: &str) -> Vec<PathBuf> {
+    let changed = (|| -> Result<Vec<PathBuf>, git2::Error> {
+        let repository = git2::Repository::discover(workspace_root)?;
+        let Some(workdir) = repository.workdir().map(Path::to_path_buf) else {
+            return Ok(Vec::new());
+        };
+        let tree = |oid: &str| -> Result<git2::Tree<'_>, git2::Error> {
+            repository.find_commit(git2::Oid::from_str(oid)?)?.tree()
+        };
+        let diff = repository.diff_tree_to_tree(Some(&tree(from)?), Some(&tree(to)?), None)?;
+        // The workspace may be a subdirectory of the work tree, and either
+        // may be reached through a symlink (`/var` and `/private/var`).
+        let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let Ok(inside) = canonical(workspace_root)
+            .strip_prefix(canonical(&workdir))
+            .map(Path::to_path_buf)
+        else {
+            return Ok(Vec::new());
+        };
+        let mut paths = Vec::new();
+        for delta in diff.deltas() {
+            for file in [delta.old_file().path(), delta.new_file().path()]
+                .into_iter()
+                .flatten()
+            {
+                let Ok(relative) = file.strip_prefix(&inside) else {
+                    continue;
+                };
+                let absolute = workspace_root.join(relative);
+                if !paths.contains(&absolute) {
+                    paths.push(absolute);
+                }
+            }
+        }
+        Ok(paths)
+    })();
+    changed.unwrap_or_else(|error| {
+        tracing::debug!(%error, from, to, "could not diff the commits HEAD moved between");
+        Vec::new()
+    })
+}
+
 fn normalized_path_key(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
@@ -1429,6 +1549,30 @@ mod tests {
         );
         assert_eq!(snapshot.polling_interval_secs, Some(30));
         assert!(snapshot.last_poll_epoch_secs.is_some());
+    }
+
+    /// A saved file is reported as pending in answers from the moment the
+    /// watcher sees it until its batch is indexed.
+    #[tokio::test]
+    async fn a_saved_file_is_pending_until_its_batch_is_indexed() {
+        let root = unique_test_root("watch-pending");
+        let path = root.join("src/app.ts");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "export function app(): void {}").unwrap();
+        let (watcher, _, _, _, _) = test_watcher(root.clone());
+        let mut changed = Vec::new();
+        watcher.handle_event(
+            notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any))
+                .add_path(path.clone()),
+            &mut changed,
+        );
+        let pending = watcher.index_health.freshness(3);
+        assert_eq!(pending.pending_files, ["src/app.ts"], "{pending:?}");
+
+        watcher.process_changes(changed).await;
+        assert_eq!(watcher.index_health.freshness(3).pending, 0);
+        assert!(watcher.index_health.freshness(3).updated_secs_ago.is_some());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
@@ -1631,6 +1775,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Agents commit constantly. A commit on the checked-out branch changes
+    /// no indexed file (the edits were already indexed as they were saved),
+    /// so it must not invalidate the workspace or run index work; Git history
+    /// facts still refresh.
+    #[tokio::test]
+    async fn a_commit_on_the_current_branch_does_no_index_work() {
+        let root = unique_test_root("watch-commit");
+        std::fs::create_dir_all(root.join(".git/refs/heads")).expect("create git refs");
+        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").expect("write head");
+        std::fs::write(root.join(".git/refs/heads/main"), "first\n").expect("write main");
+        let (mut watcher, _, _, _, index_work) = test_watcher(root.clone());
+        let refresh = GitIntelligenceRefreshHandle::for_test();
+        watcher.git_intelligence = Some(refresh.clone());
+        watcher.capture_head_baseline().await;
+        let initial_epoch = watcher.repo_state.lock().await.current_epoch();
+
+        for oid in ["second", "third"] {
+            std::fs::write(root.join(".git/refs/heads/main"), format!("{oid}\n")).expect("commit");
+            watcher
+                .process_changes(vec![root.join(".git/refs/heads/main")])
+                .await;
+        }
+
+        assert_eq!(index_work.snapshot().completed_jobs, 0);
+        assert_eq!(
+            watcher.repo_state.lock().await.current_epoch(),
+            initial_epoch
+        );
+        assert_eq!(
+            refresh.latest_request_for_test().1,
+            Some("third".to_string()),
+            "history facts follow the new commit"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn head_baseline_and_transition_request_git_intelligence_refreshes() {
         let root = unique_test_root("watch-git-intelligence");
@@ -1649,7 +1829,7 @@ mod tests {
         );
 
         std::fs::write(root.join(".git/refs/heads/main"), "second-oid\n").expect("advance ref");
-        assert!(watcher.observe_head_transition().await);
+        assert!(watcher.observe_head_transition().await.changed);
         assert_eq!(
             refresh.latest_request_for_test(),
             (2, Some("second-oid".to_string()))
@@ -1802,8 +1982,9 @@ mod tests {
         );
         assert_eq!(index_work.snapshot().completed_jobs, 1);
 
-        // Moving the active ref is a reset-style transition and must also run
-        // one reindex cycle, even when the move is observed more than once.
+        // Moving the active ref (a commit, amend or reset) reindexes the
+        // files between the two commits once, as saved edits, without
+        // invalidating the workspace: agents commit constantly.
         fixture
             .primary
             .reference("refs/heads/feature", sibling_commit, true, "test reset")
@@ -1816,7 +1997,7 @@ mod tests {
             .await;
         assert_eq!(
             watcher.repo_state.lock().await.current_epoch(),
-            initial_epoch + 2
+            initial_epoch + 1
         );
         assert_eq!(index_work.snapshot().completed_jobs, 2);
 
@@ -1832,10 +2013,9 @@ mod tests {
             .await;
         assert_eq!(
             watcher.repo_state.lock().await.current_epoch(),
-            initial_epoch + 3
+            initial_epoch + 2
         );
         assert_eq!(index_work.snapshot().completed_jobs, 3);
-        assert_eq!(indexer.lock().await.graph_snapshot_id(), 0);
 
         fixture.cleanup();
     }

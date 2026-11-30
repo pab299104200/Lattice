@@ -566,6 +566,27 @@ impl VectorStore {
         Ok(keys)
     }
 
+    pub(crate) fn file_vector_counts(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, usize>, LatticeError> {
+        let state = self.lock_state("count vectors per file")?;
+        let mut statement = state
+            .conn
+            .prepare("SELECT file, COUNT(*) FROM vectors GROUP BY file")
+            .map_err(|e| LatticeError::Storage(format!("Failed to count vectors per file: {e}")))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|e| LatticeError::Storage(format!("Failed to count vectors per file: {e}")))?;
+        let mut counts = std::collections::BTreeMap::new();
+        for row in rows {
+            let (file, count) = row
+                .map_err(|e| LatticeError::Storage(format!("Failed to read vector count: {e}")))?;
+            counts.insert(file, count.max(0) as usize);
+        }
+        Ok(counts)
+    }
     pub(crate) fn vector_count(&self) -> Result<usize, LatticeError> {
         let state = self.lock_state("count vectors")?;
         let count: i64 = state
@@ -615,6 +636,12 @@ fn scope_matches(stored: VectorScope, requested: VectorScope) -> bool {
 }
 
 impl VectorIndex for VectorStore {
+    fn stored_file_counts(
+        &self,
+    ) -> Result<Option<std::collections::BTreeMap<String, usize>>, LatticeError> {
+        self.file_vector_counts().map(Some)
+    }
+
     fn begin_publication(
         &self,
     ) -> Result<Box<dyn super::vector_index::VectorPublicationLease + '_>, LatticeError> {

@@ -324,12 +324,12 @@ impl GraphStore {
             )
         })?;
         let publication = objects.begin_publication(owner, proposed)?;
+        let keys = objects.put_batch(rows.iter().map(|(_, _, _, body)| body.as_bytes()))?;
         let staged = rows
             .into_iter()
-            .map(|(file, name, offset, body)| {
-                Ok((file, name, offset, objects.put(body.as_bytes())?))
-            })
-            .collect::<Result<Vec<_>, LatticeError>>()?;
+            .zip(keys)
+            .map(|((file, name, offset, _), key)| (file, name, offset, key))
+            .collect::<Vec<_>>();
         let tx = self
             .conn
             .unchecked_transaction()
@@ -561,10 +561,7 @@ impl GraphStore {
             })?;
             let publication = objects
                 .begin_publication(owner, expected.iter().cloned().collect::<BTreeSet<_>>())?;
-            let stored = nodes
-                .iter()
-                .map(|node| objects.put(node.body.as_bytes()))
-                .collect::<Result<Vec<_>, _>>()?;
+            let stored = objects.put_batch(nodes.iter().map(|node| node.body.as_bytes()))?;
             debug_assert_eq!(expected, stored);
             (stored, Some(publication))
         } else {

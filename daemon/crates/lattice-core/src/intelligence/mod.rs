@@ -1,5 +1,8 @@
 pub mod agent;
 pub mod docs;
+pub mod exact;
+pub mod file_text;
+pub mod grep_fallback;
 
 #[cfg(test)]
 mod agent_tests;
@@ -9,6 +12,12 @@ mod benchmark_tests;
 
 #[cfg(test)]
 mod docs_tests;
+#[cfg(test)]
+mod exact_tests;
+#[cfg(test)]
+mod file_text_tests;
+#[cfg(test)]
+mod grep_fallback_tests;
 
 #[cfg(test)]
 mod risk_scoring_tests;
@@ -17,23 +26,27 @@ use std::collections::HashMap;
 
 pub use agent::{
     diagnose_failure, expand_context, find_relevant_tests, get_repo_playbook,
-    get_working_set_context, impact_from_diff, plan_edit, prepare_change, summarize_subsystem,
-    trace_scenario, AffectedSymbolImpact, BundleMode, ChangedFileImpact, ChangedSymbolImpact,
-    CompactFileSummary, CompactSymbolSummary, DiffImpactReport, DiffImpactStats,
-    EditSpanRecommendation, ExpandContextSeed, ExpandedContext, ExpandedContextStats,
-    ExpandedFileContext, ExpandedFileSymbolContext, ExpandedRelationshipContext,
-    ExpandedSymbolContext, ExpandedTestContext, FailureDiagnosis, FailureDiagnosisStats,
-    FileRecommendation, MemoryHighlight, PlanEditBundle, PlanEditDocRecommendation, PlanEditImpact,
-    PlanEditStats, RepoPlaybook, RepoPlaybookStats, ReviewChecklistItem, RiskRecommendation,
-    ScenarioPathSegment, ScenarioSignal, ScenarioTraceBundle, ScenarioTraceStats, SubsystemSummary,
-    SubsystemSummaryStats, SymbolRecommendation, TaskBundle, TaskBundleStats, TestRecommendation,
-    TestSelectionReport, WorkingSetContext, WorkingSetStats,
+    get_working_set_context, impact_from_diff, is_supporting_code, plan_edit, prepare_change,
+    summarize_subsystem, trace_scenario, AffectedSymbolImpact, BundleMode, ChangedFileImpact,
+    ChangedSymbolImpact, CompactFileSummary, CompactSymbolSummary, DiffImpactReport,
+    DiffImpactStats, EditSpanRecommendation, ExpandContextSeed, ExpandedContext,
+    ExpandedContextStats, ExpandedFileContext, ExpandedFileSymbolContext,
+    ExpandedRelationshipContext, ExpandedSymbolContext, ExpandedTestContext, FailureDiagnosis,
+    FailureDiagnosisStats, FileRecommendation, MemoryHighlight, PlanEditBundle,
+    PlanEditDocRecommendation, PlanEditImpact, PlanEditStats, RepoPlaybook, RepoPlaybookStats,
+    ReviewChecklistItem, RiskRecommendation, ScenarioPathSegment, ScenarioSignal,
+    ScenarioTraceBundle, ScenarioTraceStats, SubsystemSummary, SubsystemSummaryStats,
+    SymbolRecommendation, TaskBundle, TaskBundleStats, TestRecommendation, TestSelectionReport,
+    WorkingSetContext, WorkingSetStats,
 };
 pub use docs::{
     find_stale_docs, get_backlinks, get_docs_capsule, get_outgoing_links, BacklinksReport, DocHit,
     DocsCapsule, DocsCapsuleStats, DocsTargetKind, LinkReference, OutgoingLinksReport,
     RelatedDocSymbol, StaleDocHit, StaleDocsReport, StaleDocsStats,
 };
+pub use exact::{exact_matches, exact_matches_in_sources, ExactHit, ExactKind};
+pub use file_text::{rank_files_by_text, FileTextHit};
+pub use grep_fallback::{grep_fallback, GrepFallback, GrepFileHit};
 
 // ── Project Rules Detection ──────────────────────────────────────────
 

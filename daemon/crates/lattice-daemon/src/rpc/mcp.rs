@@ -129,6 +129,12 @@ pub struct McpHandler {
     indexing: Arc<AtomicBool>,
     index_work: Arc<IndexWorkCoordinator>,
     runtime_work: Arc<RuntimeWorkTracker>,
+    /// How long a graph-reading tool call waits for a workspace's first graph
+    /// while it is being indexed (`LATTICE_BOOTSTRAP_WAIT_SECS`).
+    first_graph_wait: std::time::Duration,
+    /// How long a query job waits for a free worker before the request is
+    /// answered "busy".
+    query_admission_wait: std::time::Duration,
     context_cache: Arc<Mutex<ContextHandleCache>>,
     session_metrics: Arc<Mutex<SessionMetrics>>,
     adoption_metrics: Arc<AdoptionMetricsStore>,
@@ -677,6 +683,12 @@ struct StatusSnapshot {
 }
 
 const MAX_CONCURRENT_QUERY_JOBS: usize = 2;
+/// A query job waits this long for a free worker before its request is
+/// answered "busy". Jobs take well under a second, so several agents calling
+/// at once are served in turn; the bound keeps a stuck worker from building a
+/// queue of stale requests.
+const QUERY_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+const QUERY_ADMISSION_POLL: std::time::Duration = std::time::Duration::from_millis(15);
 
 #[derive(Debug, PartialEq, Eq)]
 enum QueryJobError {
@@ -934,6 +946,8 @@ impl McpHandler {
             indexing,
             index_work,
             runtime_work: Arc::new(RuntimeWorkTracker::default()),
+            first_graph_wait: first_graph_wait_from_env(),
+            query_admission_wait: QUERY_ADMISSION_WAIT,
             context_cache: Arc::new(Mutex::new(ContextHandleCache::new_with_persistence(
                 context_cache_path,
             ))),
@@ -989,6 +1003,18 @@ impl McpHandler {
     ) -> Self {
         self.checkout_id = checkout_id;
         self.parsed_cache = parsed_cache;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_query_admission_wait(mut self, wait: std::time::Duration) -> Self {
+        self.query_admission_wait = wait;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_first_graph_wait(mut self, wait: std::time::Duration) -> Self {
+        self.first_graph_wait = wait;
         self
     }
 
@@ -1139,6 +1165,38 @@ impl McpHandler {
         })
     }
 
+    /// Every parsed source file, including files without a named symbol (the
+    /// graph has no node for those). Never waits on a busy indexer: without
+    /// the list, the files that do have symbols are still searched.
+    fn indexed_source_files(&self) -> Vec<String> {
+        self.indexer
+            .try_lock()
+            .map(|indexer| indexer.parsed_files().keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Wait up to `first_graph_wait` while the workspace is indexing and no
+    /// graph has been published yet. Returns at once otherwise.
+    async fn wait_for_first_graph(&self) {
+        let deadline = Instant::now() + self.first_graph_wait;
+        loop {
+            if !self.is_indexing() {
+                return;
+            }
+            // The indexer may hold the engine lock while it publishes; treat
+            // a busy lock as "not yet" rather than blocking on it.
+            if let Ok(engine) = self.engine.try_lock() {
+                if !workflow_graph_is_empty(engine.graph()) {
+                    return;
+                }
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(FIRST_GRAPH_POLL_INTERVAL).await;
+        }
+    }
+
     fn is_indexing(&self) -> bool {
         self.indexing.load(Ordering::Relaxed)
             || self
@@ -1286,6 +1344,14 @@ impl McpHandler {
                     engine.update_graph_arc(Arc::clone(&new_graph));
                 }
 
+                {
+                    let mut repo_state = repo_state.lock().await;
+                    repo_state.mark_published_epoch(target_epoch);
+                }
+                indexing.store(false, Ordering::Relaxed);
+                // The graph is published; embeddings follow without the
+                // index-work slot, giving way to any index work that starts.
+                drop(index_permit);
                 if background_vector_sync_enabled() {
                     if let (Some(embedding_engine), Some(vector_index)) =
                         (embedding_engine.get(), vector_index.as_ref())
@@ -1293,14 +1359,16 @@ impl McpHandler {
                         let graph_for_sync = Arc::clone(&new_graph);
                         let embedding_for_sync = Arc::clone(embedding_engine);
                         let vector_for_sync = Arc::clone(vector_index);
+                        let index_work_for_sync = Arc::clone(&index_work);
                         let child_work = runtime_work.begin();
-                        let child_permit = Arc::clone(&index_permit);
                         match tokio::task::spawn_blocking(move || {
-                            let (_child_work, _child_permit) = (child_work, child_permit);
-                            crate::vector_sync::sync_full_graph_embeddings(
+                            let _child_work = child_work;
+                            crate::vector_sync::sync_full_graph_embeddings_paced(
                                 &graph_for_sync,
                                 embedding_for_sync.as_ref(),
                                 vector_for_sync.as_ref(),
+                                &|| index_work_for_sync.snapshot().active_jobs > 0,
+                                crate::vector_sync::BACKGROUND_YIELD_POLL,
                             )
                         })
                         .await
@@ -1317,12 +1385,6 @@ impl McpHandler {
                         }
                     }
                 }
-
-                {
-                    let mut repo_state = repo_state.lock().await;
-                    repo_state.mark_published_epoch(target_epoch);
-                }
-                indexing.store(false, Ordering::Relaxed);
                 break;
             }
             refresh_running.store(false, Ordering::Release);
@@ -1398,15 +1460,24 @@ impl McpHandler {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        let permit = self
-            .query_admission
-            .try_acquire()
-            .map_err(|error| match error {
-                QueryAdmissionError::CapacityExhausted { .. } => QueryJobError::Busy,
-                QueryAdmissionError::InvalidCapacity => {
+        // Wait, bounded, for a free worker: several agents calling at once
+        // are served in turn instead of being told to retry. The wait is a
+        // plain await, so a cancelled request leaves the queue at once.
+        let admission_deadline = Instant::now() + self.query_admission_wait;
+        let permit = loop {
+            match self.query_admission.try_acquire() {
+                Ok(permit) => break permit,
+                Err(QueryAdmissionError::CapacityExhausted { .. }) => {
+                    if Instant::now() >= admission_deadline {
+                        return Err(QueryJobError::Busy);
+                    }
+                    tokio::time::sleep(QUERY_ADMISSION_POLL).await;
+                }
+                Err(QueryAdmissionError::InvalidCapacity) => {
                     unreachable!("McpHandler constructs query admission with a positive capacity")
                 }
-            })?;
+            }
+        };
         let runtime_work = self.runtime_work.begin();
         tokio::task::spawn_blocking(move || {
             let (_permit, _runtime_work) = (permit, runtime_work);
@@ -1789,7 +1860,12 @@ impl McpHandler {
         let span = tracing::info_span!("tool", name = tool_name);
         let tool_called_event = self.capture_tool_called(tool_name, arguments);
         let started = Instant::now();
-
+        // Before the retrieval deadline starts: a call made during the first
+        // index waits, bounded, for the first graph instead of answering
+        // "indexing" at once.
+        if tool_reads_graph(tool_name) {
+            self.wait_for_first_graph().await;
+        }
         let request_control = request_control::RequestControl::retrieval();
         let mut result = request_control::scope(request_control, async {
             match tool_name {
@@ -3658,6 +3734,7 @@ impl McpHandler {
         };
         let query_owned = query.to_string();
         let workspace_root = self.workspace_root.to_string_lossy().to_string();
+        let exact_files = self.indexed_source_files();
         let deadline = request_control::current().map(|control| control.deadline());
         // Q2: opt-in to the principled retrieval_v1 ranker for the context tool,
         // adapted into the same capsule schema. Default OFF — the heuristic
@@ -3724,6 +3801,15 @@ impl McpHandler {
                         deadline,
                     )
                 };
+                let mut capsule = capsule;
+                let exact =
+                    lattice_core::intelligence::exact_matches_in_sources(
+                        engine.graph(),
+                        &query_owned,
+                        &exact_files,
+                        workspace_source_reader(std::path::Path::new(&workspace_root)),
+                    );
+                pin_exact_hits_in_capsule(&mut capsule, &exact);
                 let request = workflow_v2::WorkflowRequest {
                     input: query_owned,
                     entry_files: Vec::new(),
@@ -3826,6 +3912,10 @@ impl McpHandler {
                 )
             }
         };
+        // A change request must be answered the same way every time it is
+        // asked. The shared query history grows the budget per repeat, so each
+        // request starts from an empty one.
+        let engine = engine.snapshot_without_history();
         let query_owned = query.to_string();
         let mut query_engine = engine.clone();
         let (mut capsule, project_rules) = match self
@@ -3889,12 +3979,45 @@ impl McpHandler {
             )
             .await?;
         let outcome_memory_reuse_count = count_outcome_memory_reuse(&capsule.memories);
+        // Docs are ranked by the docs ranker and returned in `docs`. Unless the
+        // task is about the docs themselves, Markdown files leave the delivered
+        // code lists (below). They stay in the capsule: a governing section's
+        // links to the code it names are how a request reaches that code.
+        let docs_targeted = task_targets_docs(query, &entry_files);
         let entry_files_for_bundle = entry_files.clone();
         let entry_symbols_for_bundle = entry_symbols.clone();
-        let capsule_for_bundle = capsule.clone();
+        let mut capsule_for_bundle = capsule.clone();
+        let query_for_docs = query.to_string();
+        let exact_root = self.workspace_root.clone();
+        let exact_files = self.indexed_source_files();
+        let exact_files_for_search = exact_files.clone();
         let git_intelligence = self.git_intelligence_snapshot();
         let published_health = self.published_health_facts();
-        let (bundle, delivery_mode, mode_reason, health_presentation) = match self
+        // Symbols nearest the request by embedding: a third ranking beside
+        // symbol names and file text, for requests whose words differ from
+        // the code's ("security monitoring feed" for `siem.py`).
+        let semantic_hits: Vec<lattice_core::storage::VectorSearchResult> =
+            if semantic_fusion_enabled() {
+                match (self.embed_query_for_fallback(query), engine.vector_index()) {
+                    (Some(embedding), Some(index)) => index
+                        .search_in_scope(
+                            &embedding,
+                            SEMANTIC_FUSION_SYMBOLS,
+                            lattice_core::storage::VectorScope::Symbol,
+                        )
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+        let (
+            bundle,
+            delivery_mode,
+            mode_reason,
+            health_presentation,
+            (docs_report, confidence, search_fallback),
+        ) = match self
             .run_query_job(move || {
                 // Built once per request rather than once per bundle mode: a
                 // score walks every input weight and the index ranks the whole
@@ -3905,7 +4028,32 @@ impl McpHandler {
                     published_health.as_ref(),
                     false,
                 );
-                let compact_bundle = prepare_change(
+                // Rank the governing docs first: the code their top sections
+                // name joins the code query's results, so a request reaches
+                // the implementing file through its spec.
+                let docs_report = get_docs_capsule(
+                    engine.graph(),
+                    &query_for_docs,
+                    &entry_files_for_bundle,
+                    &entry_symbols_for_bundle,
+                    PREPARE_CHANGE_DOC_LIMIT,
+                );
+                add_doc_referenced_code(&mut capsule_for_bundle, &docs_report);
+                // Files whose text uses the request's rare words, as grep
+                // would find them; symbol-name matches alone miss code such as
+                // a `readyz` endpoint or a `daily_quota_minutes` field.
+                let text_hits = lattice_core::intelligence::rank_files_by_text(
+                    engine.graph(),
+                    &query_for_docs,
+                    TEXT_RANKED_PIVOT_FILES + TEXT_RANKED_CONTEXT_FILES,
+                );
+                add_text_ranked_code(&mut capsule_for_bundle, &text_hits);
+                let semantic_ranked = add_semantic_ranked_code(
+                    &mut capsule_for_bundle,
+                    engine.graph(),
+                    &semantic_hits,
+                );
+                let mut compact_bundle = prepare_change(
                     engine.graph(),
                     &capsule_for_bundle,
                     &entry_files_for_bundle,
@@ -3914,9 +4062,15 @@ impl McpHandler {
                     BundleMode::Compact,
                     Some(&health),
                 );
+                // The mode is chosen on the code the answer will deliver: Markdown
+                // leaves the code lists below, so a compact answer whose strong files
+                // were docs is not strong.
+                if !docs_targeted {
+                    remove_markdown_from_bundle(&mut compact_bundle);
+                }
                 let (delivery_mode, mode_reason) =
                     select_task_bundle_mode(requested_mode, &compact_bundle);
-                let bundle = if matches!(delivery_mode, BundleMode::Full) {
+                let mut bundle = if matches!(delivery_mode, BundleMode::Full) {
                     prepare_change(
                         engine.graph(),
                         &capsule_for_bundle,
@@ -3929,11 +4083,64 @@ impl McpHandler {
                 } else {
                     compact_bundle
                 };
+                if !docs_targeted {
+                    remove_markdown_from_bundle(&mut bundle);
+                }
+                let text_ranked: Vec<&str> =
+                    text_hits.iter().map(|hit| hit.file.as_str()).collect();
+                let name_ranked: Vec<String> = bundle
+                    .primary_files
+                    .iter()
+                    .chain(&bundle.secondary_files)
+                    .map(|file| file.file.clone())
+                    .collect();
+                let semantic_ranked: Vec<&str> =
+                    semantic_ranked.iter().map(String::as_str).collect();
+                fuse_bundle_with_rankings(&mut bundle, &[&text_ranked, &semantic_ranked]);
+                put_change_targets_first(&mut bundle);
+                // An exact symbol name or verbatim text in the request is the
+                // answer grep would give; it leads, at grep's line.
+                let exact = lattice_core::intelligence::exact_matches_in_sources(
+                    engine.graph(),
+                    &query_for_docs,
+                    &exact_files,
+                    workspace_source_reader(&exact_root),
+                );
+                pin_exact_hits(&mut bundle, &exact);
+                fill_missing_evidence(&mut bundle, &text_hits);
+                describe_final_answer(&mut bundle, engine.graph(), &project_rules);
+                let mut confidence =
+                    answer_confidence(&bundle, &name_ranked, &text_hits, &exact, &query_for_docs);
+                // Not sure: run the search the agent would run next, here,
+                // and return it with what was searched.
+                let top_file = bundle
+                    .symbols
+                    .first()
+                    .map(|symbol| symbol.file.clone())
+                    .or_else(|| bundle.primary_files.first().map(|file| file.file.clone()));
+                let search_fallback = search_fallback_needed(&confidence).then(|| {
+                    let found = lattice_core::intelligence::grep_fallback(
+                        &exact_files_for_search,
+                        &query_for_docs,
+                        workspace_source_reader(&exact_root),
+                    );
+                    confirm_with_search(&mut confidence, top_file.as_deref(), &found);
+                    if let Some(object) = confidence.as_object_mut() {
+                        object.insert("fallback".into(), json!(found.command));
+                    }
+                    search_fallback_value(&found)
+                });
                 // Scored inside the job: the index borrows the graph snapshot
                 // this closure owns, and only the rendered section escapes.
                 let health_presentation =
                     change_set_health_presentation(Some(&health), task_bundle_change_set(&bundle));
-                (bundle, delivery_mode, mode_reason, health_presentation)
+                (
+                    bundle,
+                    delivery_mode,
+                    mode_reason,
+                    health_presentation,
+                    (docs_report, confidence, search_fallback),
+                )
             })
             .await
         {
@@ -3980,11 +4187,21 @@ impl McpHandler {
         )
         .await;
         attach_health_presentation(&mut workflow_bundle.structured_payload, health_presentation);
+        let answer = workflow_v2::prepare_change::PrepareChangeAnswer {
+            bundle: workflow_bundle,
+            confidence,
+            search_fallback,
+            docs: docs_report
+                .docs
+                .iter()
+                .map(workflow_v2::docs_capsule::doc_pivot)
+                .collect(),
+        };
 
         self.serialize_workflow_with_context_handle(
             "prepare_change",
             args,
-            workflow_bundle,
+            answer,
             &handle.legacy_handle,
             "prepare_change",
             &metadata,
@@ -5807,6 +6024,17 @@ impl McpHandler {
         response_options: &WorkflowResponseOptions,
     ) -> Result<Value, (i32, String)> {
         attach_retrieval_completion_metadata(&mut value, request_control::current());
+        if let Some(object) = value.as_object_mut() {
+            let head = crate::repo_state::resolve_repo_state(&self.workspace_root);
+            object.insert(
+                "index".to_string(),
+                index_freshness_value(
+                    head.as_ref().and_then(|head| head.head_ref.as_deref()),
+                    head.as_ref().and_then(|head| head.head_oid.as_deref()),
+                    &self.index_health.freshness(INDEX_PENDING_FILES_SHOWN),
+                ),
+            );
+        }
         if self.is_indexing() {
             let snapshot_id = self.current_repo_epoch().await;
             attach_indexing_freshness(&mut value, snapshot_id);
@@ -5859,42 +6087,15 @@ impl McpHandler {
         let effective_token_cap = response_options
             .max_tokens
             .unwrap_or_else(|| default_workflow_token_cap(budget));
-        // Health yields before the answer does. It is evidence *about* the
-        // response, so an over-cap payload sheds its health citations first and
-        // only downgrades the whole delivery mode if that was not enough --
-        // otherwise an annotation would decide how much of the answer a caller
-        // receives. The section keeps its availability and counts, so a trimmed
-        // section still cannot be mistaken for a clean one.
-        if approx_value_tokens(&value) > effective_token_cap {
-            if let Some(object) = value.as_object_mut() {
-                prune_health_section(object, 0);
-            }
-        }
-        // Current workflow bundles carry audit and legacy structured
-        // projections alongside the public ranked projection. Shed those
-        // duplicates before downgrading the answer to tiny mode, so a compact
-        // budget that can hold a relevant memory does not lose that lesson.
-        let supporting_projections_trimmed = if approx_value_tokens(&value) > effective_token_cap {
-            trim_workflow_v2_supporting_projections(&mut value, effective_token_cap)
-        } else {
-            false
-        };
-        let mut truncated =
-            supporting_projections_trimmed || approx_value_tokens(&value) > effective_token_cap;
-        if truncated {
-            if !matches!(budget, WorkflowBudget::Tiny) {
-                budget = WorkflowBudget::Tiny;
-                apply_workflow_budget(
-                    tool_name,
-                    &mut value,
-                    budget,
-                    pruning_profile,
-                    &mut metadata,
-                );
-                attach_agent_retrieval_guidance(tool_name, &mut value);
-            }
-            trim_value_for_token_budget(&mut value, effective_token_cap);
-        }
+        let (fitted_budget, mut truncated) = fit_workflow_value_to_cap(
+            tool_name,
+            &mut value,
+            budget,
+            effective_token_cap,
+            pruning_profile,
+            &mut metadata,
+        );
+        budget = fitted_budget;
 
         let mut wire_format = select_workflow_wire_format(
             response_options,
@@ -5967,7 +6168,19 @@ impl McpHandler {
                 wire_format,
             )
         {
-            trim_final_workflow_projection(&mut value);
+            // Make room for the lesson. Keep the top ranked item if the lesson
+            // still fits beside it; otherwise the lesson wins, as before.
+            let listed_before = ranked_list_totals(&value);
+            trim_final_workflow_projection(&mut value, true);
+            if !self.workflow_memory_delivery_preview_fits(
+                &value,
+                effective_token_cap,
+                response_options.render,
+                wire_format,
+            ) {
+                trim_final_workflow_projection(&mut value, false);
+            }
+            record_omitted_items(&mut value, listed_before);
             set_workflow_truncated(&mut value);
             refresh_workflow_approx_tokens(&mut value, response_options.render, wire_format);
         }
@@ -5981,13 +6194,12 @@ impl McpHandler {
         .await;
         refresh_workflow_approx_tokens(&mut value, response_options.render, wire_format);
 
-        if rendered_workflow_text_tokens(&value, response_options.render, wire_format)
-            > effective_token_cap
-        {
-            trim_final_workflow_projection(&mut value);
-            set_workflow_truncated(&mut value);
-            refresh_workflow_approx_tokens(&mut value, response_options.render, wire_format);
-        }
+        fit_rendered_workflow_projection(
+            &mut value,
+            effective_token_cap,
+            response_options.render,
+            wire_format,
+        );
 
         if rendered_workflow_text_tokens(&value, response_options.render, wire_format)
             > effective_token_cap
@@ -6832,26 +7044,60 @@ impl McpHandler {
                 .then_with(|| left.line.cmp(&right.line))
         });
 
-        let results: Vec<Value> = matches
-            .into_iter()
-            .take(limit)
-            .map(|(n, _, match_reason)| {
-                let mut obj = json!({
-                    "symbol": n.name,
-                    "file": n.file,
-                    "line": n.line,
-                    "kind": n.kind.short_code(),
-                    "match_reason": match_reason,
-                });
-                if detail == "full" {
-                    if let Some(m) = obj.as_object_mut() {
-                        m.insert("exported".to_string(), json!(n.is_exported));
-                        m.insert("signature".to_string(), json!(n.signature));
-                    }
-                }
-                obj
+        // Exact hits lead, as grep would answer them: the definition of a
+        // named symbol, or the line holding verbatim text.
+        let exact_files = self.indexed_source_files();
+        let exact = lattice_core::intelligence::exact_matches_in_sources(
+            engine.graph(),
+            pattern,
+            &exact_files,
+            workspace_source_reader(&self.workspace_root),
+        );
+        let mut results: Vec<Value> = exact
+            .iter()
+            .map(|hit| {
+                json!({
+                    "symbol": hit.symbol,
+                    "file": hit.file,
+                    "line": hit.line,
+                    "kind": hit.symbol_kind,
+                    "match_reason": match hit.kind {
+                        lattice_core::intelligence::ExactKind::Name => "exact_name",
+                        lattice_core::intelligence::ExactKind::Text => "exact_text",
+                        lattice_core::intelligence::ExactKind::Route => "exact_route",
+                        lattice_core::intelligence::ExactKind::Path => "exact_path",
+                    },
+                })
             })
             .collect();
+        let exact_locations: std::collections::HashSet<(String, usize)> = exact
+            .iter()
+            .map(|hit| (hit.file.clone(), hit.line))
+            .collect();
+        matches.retain(|(node, _, _)| !exact_locations.contains(&(node.file.clone(), node.line)));
+        let remaining = limit.saturating_sub(results.len());
+        results.extend(
+            matches
+                .into_iter()
+                .take(remaining)
+                .map(|(n, _, match_reason)| {
+                    let mut obj = json!({
+                        "symbol": n.name,
+                        "file": n.file,
+                        "line": n.line,
+                        "kind": n.kind.short_code(),
+                        "match_reason": match_reason,
+                    });
+                    if detail == "full" {
+                        if let Some(m) = obj.as_object_mut() {
+                            m.insert("exported".to_string(), json!(n.is_exported));
+                            m.insert("signature".to_string(), json!(n.signature));
+                        }
+                    }
+                    obj
+                }),
+        );
+        results.truncate(limit);
 
         Ok(wrap_tool_result(json!({
             "pattern": pattern,
@@ -9458,6 +9704,10 @@ impl McpHandler {
             let mut eng = engine.lock().await;
             eng.update_graph_arc(std::sync::Arc::clone(&new_graph));
             drop(eng);
+            // Answer from the new graph now; embeddings follow without the
+            // index-work slot, giving way to any index work that starts.
+            indexing.store(false, Ordering::Relaxed);
+            drop(index_permit);
 
             if let (Some(embedding_engine), Some(vector_index)) =
                 (embedding_engine.get(), vector_index.as_ref())
@@ -9465,14 +9715,16 @@ impl McpHandler {
                 let graph_for_sync = Arc::clone(&new_graph);
                 let embedding_for_sync = Arc::clone(embedding_engine);
                 let vector_for_sync = Arc::clone(vector_index);
+                let index_work_for_sync = Arc::clone(&index_work);
                 let child_work = runtime_work.begin();
-                let child_permit = Arc::clone(&index_permit);
                 match tokio::task::spawn_blocking(move || {
-                    let (_child_work, _child_permit) = (child_work, child_permit);
-                    crate::vector_sync::sync_full_graph_embeddings(
+                    let _child_work = child_work;
+                    crate::vector_sync::sync_full_graph_embeddings_paced(
                         &graph_for_sync,
                         embedding_for_sync.as_ref(),
                         vector_for_sync.as_ref(),
+                        &|| index_work_for_sync.snapshot().active_jobs > 0,
+                        crate::vector_sync::BACKGROUND_YIELD_POLL,
                     )
                 })
                 .await
@@ -9781,6 +10033,82 @@ fn attach_query_progress_metadata(value: &mut Value, progress: &QueryProgress) {
     }
 }
 
+/// Pending files an answer names; the count covers the rest.
+const INDEX_PENDING_FILES_SHOWN: usize = 3;
+
+/// What an answer was computed from: the working tree (uncommitted edits
+/// included) on a branch at a commit, how long ago the index changed, and
+/// saved files not yet indexed.
+fn index_freshness_value(
+    head_ref: Option<&str>,
+    head_oid: Option<&str>,
+    freshness: &crate::index_health::IndexFreshness,
+) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert("source".into(), json!("working tree"));
+    if let Some(branch) = head_ref.map(|r| r.strip_prefix("refs/heads/").unwrap_or(r)) {
+        object.insert("branch".into(), json!(branch));
+    }
+    if let Some(oid) = head_oid {
+        object.insert(
+            "commit".into(),
+            json!(oid.chars().take(7).collect::<String>()),
+        );
+    }
+    if let Some(age) = freshness.updated_secs_ago {
+        object.insert("updated_s_ago".into(), json!(age));
+    }
+    object.insert("pending".into(), json!(freshness.pending));
+    if !freshness.pending_files.is_empty() {
+        object.insert("pending_files".into(), json!(freshness.pending_files));
+    }
+    Value::Object(object)
+}
+
+/// One Markdown line for [`index_freshness_value`].
+fn markdown_index_line(index: &Value) -> Option<String> {
+    let index = index.as_object()?;
+    // Bounded: the default Markdown answer has a 2,000-byte contract.
+    let branch = index.get("branch").and_then(Value::as_str).map(|branch| {
+        if branch.chars().count() > 24 {
+            format!("{}…", branch.chars().take(23).collect::<String>())
+        } else {
+            branch.to_string()
+        }
+    });
+    let mut line = "- Index: working tree".to_string();
+    match (branch, index.get("commit").and_then(Value::as_str)) {
+        (Some(branch), Some(commit)) => line.push_str(&format!(" at {branch}@{commit}")),
+        (Some(branch), None) => line.push_str(&format!(" at {branch}")),
+        (None, Some(commit)) => line.push_str(&format!(" at detached@{commit}")),
+        (None, None) => {}
+    }
+    if let Some(age) = index.get("updated_s_ago").and_then(Value::as_u64) {
+        line.push_str(&format!(" ({age} s ago)"));
+    }
+    let pending = index.get("pending").and_then(Value::as_u64).unwrap_or(0);
+    line.push_str(&format!(", {pending} pending"));
+    let files: Vec<&str> = index
+        .get("pending_files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !files.is_empty() {
+        let mut named = files
+            .iter()
+            .map(|file| format!("`{file}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if pending as usize > files.len() {
+            named.push_str(&format!(", +{} more", pending as usize - files.len()));
+        }
+        line.push_str(&format!("; read directly: {named}"));
+    }
+    Some(line)
+}
+
 fn attach_indexing_freshness(value: &mut Value, snapshot_id: u64) {
     let Some(object) = value.as_object_mut() else {
         return;
@@ -9799,6 +10127,33 @@ fn attach_indexing_freshness(value: &mut Value, snapshot_id: u64) {
         "freshness_banner".to_string(),
         Value::String("Index refresh is in progress; results use the last published snapshot and may be stale.".to_string()),
     );
+}
+
+/// A reload after an idle unload takes a few seconds; a first index takes
+/// longer (about 20 s on a 2,000-symbol repository). A tool call arriving
+/// then waits for it, up to this bound, rather than returning an empty
+/// answer. Status, initialize and tools/list never wait.
+pub const DEFAULT_BOOTSTRAP_WAIT_SECS: u64 = 30;
+
+/// `LATTICE_BOOTSTRAP_WAIT_SECS`: the same bound the daemon applies to a
+/// workspace load in progress.
+fn first_graph_wait_from_env() -> std::time::Duration {
+    std::env::var("LATTICE_BOOTSTRAP_WAIT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(std::time::Duration::from_secs(DEFAULT_BOOTSTRAP_WAIT_SECS))
+}
+
+const FIRST_GRAPH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Tools that read the code graph. Memory tools and status answer without it.
+fn tool_reads_graph(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "context" | "prepare_change" | "impact" | "diagnose" | "search"
+    )
 }
 
 fn workflow_graph_is_empty(graph: &CodeGraph) -> bool {
@@ -10650,6 +11005,10 @@ fn select_failure_diagnosis_mode(
     }
 }
 
+/// A compact answer naming fewer code files than this widens to full: the
+/// implementing file is often just past the compact cut.
+const MIN_COMPACT_CODE_FILES: usize = 5;
+
 fn task_bundle_widen_reason(bundle: &TaskBundle) -> Option<&'static str> {
     let high_primary = bundle
         .primary_files
@@ -10669,6 +11028,8 @@ fn task_bundle_widen_reason(bundle: &TaskBundle) -> Option<&'static str> {
     } else if bundle.tests.is_empty() && bundle.primary_files.len() <= 1 && bundle.symbols.len() < 2
     {
         Some("supporting symbols and tests were still sparse")
+    } else if bundle.primary_files.len() + bundle.secondary_files.len() < MIN_COMPACT_CODE_FILES {
+        Some("fewer than 5 code files were found")
     } else {
         None
     }
@@ -11018,6 +11379,11 @@ fn select_workflow_budget(
         WorkflowBudget::Full => WorkflowBudget::Full,
         WorkflowBudget::Auto => {
             if metadata.delivery_mode == "full" {
+                WorkflowBudget::Full
+            } else if tool_name == "prepare_change" {
+                // The bundle (code, governing docs, tests, memory) is the
+                // point of prepare_change: it is sent at the full budget,
+                // fitted to the cap, unless the caller asks for less.
                 WorkflowBudget::Full
             } else if workflow_is_high_confidence(tool_name, value) || pruning_profile.prefer_tiny {
                 WorkflowBudget::Tiny
@@ -11772,27 +12138,258 @@ fn trim_value_for_token_budget(value: &mut Value, max_tokens: usize) {
     }
 }
 
-fn trim_workflow_v2_supporting_projections(value: &mut Value, max_tokens: usize) -> bool {
+/// Fit an assembled workflow value under its token cap. Returns the budget the
+/// answer is delivered under and whether anything was cut.
+fn fit_workflow_value_to_cap(
+    tool_name: &str,
+    value: &mut Value,
+    mut budget: WorkflowBudget,
+    effective_token_cap: usize,
+    pruning_profile: SessionPruningProfile,
+    metadata: &mut WorkflowRunMetadata,
+) -> (WorkflowBudget, bool) {
+    // Fields attached after this fit (workflow and budget metadata, memory
+    // delivery receipts) count against the same cap. Fitting to the cap
+    // exactly let a borderline answer pass here and then fail the final
+    // rendered-text check, where the last-resort trim used to delete every
+    // ranked item. Leave room for them.
+    let target = effective_token_cap.saturating_sub(workflow_fit_headroom(effective_token_cap));
+    if approx_value_tokens(value) <= target {
+        return (budget, false);
+    }
+    let listed_before = ranked_list_totals(value);
+
+    // Health yields before the answer does. It is evidence *about* the
+    // response, so an over-cap payload sheds its health citations first and
+    // only downgrades the whole delivery mode if that was not enough --
+    // otherwise an annotation would decide how much of the answer a caller
+    // receives. The section keeps its availability and counts, so a trimmed
+    // section still cannot be mistaken for a clean one.
+    if let Some(object) = value.as_object_mut() {
+        prune_health_section(object, 0);
+    }
+
+    // Shrink in order of least information lost: duplicated audit and legacy
+    // projections first (all of it stays behind the context handle), then
+    // per-item detail, then the ranked lists from the bottom. The ranked lists
+    // are never emptied here and the requested budget is kept.
+    if shrink_workflow_value(value, target) {
+        record_omitted_items(value, listed_before);
+        return (budget, true);
+    }
+
+    // Even one item per list does not fit: fall back to the tiny shape.
+    if !matches!(budget, WorkflowBudget::Tiny) {
+        budget = WorkflowBudget::Tiny;
+        apply_workflow_budget(tool_name, value, budget, pruning_profile, metadata);
+        attach_agent_retrieval_guidance(tool_name, value);
+    }
+    trim_value_for_token_budget(value, effective_token_cap);
+    record_omitted_items(value, listed_before);
+    (budget, true)
+}
+
+/// Room reserved for fields attached after the fit, scaled to the cap.
+fn workflow_fit_headroom(cap: usize) -> usize {
+    (cap / 8).min(120)
+}
+
+fn object_tokens(object: &serde_json::Map<String, Value>) -> usize {
+    serde_json::to_string(object)
+        .map(|serialized| serialized.len() / 4)
+        .unwrap_or(usize::MAX)
+        .max(1)
+}
+
+fn array_field_len(object: &serde_json::Map<String, Value>, key: &str) -> usize {
+    object
+        .get(key)
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len)
+}
+
+/// Ranked lists a workflow answer can carry. `context` and `prepare_change`
+/// answers use `ranked_pivots` / `relevant_context`; subsystem answers use
+/// `key_symbols` / `key_files` / `tests`. Primary lists are the answer and
+/// keep their top item; supporting lists yield first.
+const PRIMARY_RANKED_LISTS: [&str; 3] = ["ranked_pivots", "key_symbols", "docs"];
+const SUPPORTING_RANKED_LISTS: [&str; 3] = ["relevant_context", "key_files", "tests"];
+const RANKED_LISTS: [&str; 6] = [
+    "ranked_pivots",
+    "key_symbols",
+    "docs",
+    "relevant_context",
+    "key_files",
+    "tests",
+];
+
+/// Lengths of `RANKED_LISTS` as currently delivered.
+fn ranked_list_lengths(value: &Value) -> [usize; 6] {
+    let mut lengths = [0; 6];
+    if let Some(object) = value.as_object() {
+        for (length, key) in lengths.iter_mut().zip(RANKED_LISTS) {
+            *length = array_field_len(object, key);
+        }
+    }
+    lengths
+}
+
+/// Lengths of `RANKED_LISTS` before any budget cut: what is delivered plus
+/// what an earlier fit stage already reported omitted. Snapshot this before a
+/// fit stage so later stages add to the count instead of overwriting it.
+fn ranked_list_totals(value: &Value) -> [usize; 6] {
+    let mut totals = ranked_list_lengths(value);
+    for (total, key) in totals.iter_mut().zip(RANKED_LISTS) {
+        *total += value
+            .get("omitted_items")
+            .and_then(|items| items.get(key))
+            .and_then(Value::as_u64)
+            .map_or(0, |count| count as usize);
+    }
+    totals
+}
+
+/// State how many ranked items the budget left out, so an overview such as
+/// "Found 6 ranked pivots" is never contradicted silently by what was sent.
+fn record_omitted_items(value: &mut Value, before: [usize; 6]) {
+    let after = ranked_list_lengths(value);
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    let mut omitted = serde_json::Map::new();
+    let mut any = false;
+    for ((key, before), after) in RANKED_LISTS.into_iter().zip(before).zip(after) {
+        if before == 0 {
+            continue;
+        }
+        let count = before.saturating_sub(after);
+        any |= count > 0;
+        omitted.insert(key.to_string(), json!(count));
+    }
+    if !any {
+        object.remove("omitted_items");
+        return;
+    }
+    omitted.insert(
+        "reason".to_string(),
+        json!("response budget; expand the context_handle for the rest"),
+    );
+    object.insert("omitted_items".to_string(), Value::Object(omitted));
+}
+
+/// Drop per-item fields an answer can lose before it loses an item: the
+/// relevance-detail handles (the context handle still reaches them) and empty
+/// inclusion reasons. Item identity, file, symbol and line stay.
+fn strip_optional_item_detail(object: &mut serde_json::Map<String, Value>) {
+    for key in RANKED_LISTS {
+        strip_array_object_field(object, key, "relevance_detail_focus");
+        strip_array_object_field(object, key, "relevance_detail_handle");
+        if let Some(items) = object.get_mut(key).and_then(Value::as_array_mut) {
+            for item in items.iter_mut().filter_map(Value::as_object_mut) {
+                if item
+                    .get("inclusion_reason")
+                    .and_then(Value::as_str)
+                    .is_some_and(str::is_empty)
+                {
+                    item.remove("inclusion_reason");
+                }
+            }
+        }
+    }
+}
+
+/// The longest list among `keys`, as `(key, length)`.
+fn longest_list(
+    object: &serde_json::Map<String, Value>,
+    keys: &[&'static str],
+) -> (&'static str, usize) {
+    keys.iter()
+        .map(|key| (*key, array_field_len(object, key)))
+        .fold(
+            ("", 0),
+            |best, next| if next.1 > best.1 { next } else { best },
+        )
+}
+
+/// Shrink a workflow value until it fits `target` tokens, losing the least
+/// information first. Returns whether it fits. Never empties the ranked lists.
+fn shrink_workflow_value(value: &mut Value, target: usize) -> bool {
     let Some(object) = value.as_object_mut() else {
         return false;
     };
-
-    let before = object.len();
-
-    truncate_array_field(object, "ranked_pivots", 1);
-    truncate_array_field(object, "relevant_context", 1);
-    truncate_array_field(object, "stable_handles", 1);
-    truncate_array_field(object, "verification_commands", 1);
-    object.remove("event_episodes");
-    object.remove("workflow_record");
-    object.remove("render_choice");
-    object.remove("completed_stages");
-    object.remove("omitted_stages");
-
-    if approx_value_tokens(&Value::Object(object.clone())) > max_tokens {
-        object.remove("structured_payload");
+    if object_tokens(object) <= target {
+        return true;
     }
-    object.len() != before
+
+    for key in [
+        "event_episodes",
+        "workflow_record",
+        "render_choice",
+        "completed_stages",
+        "omitted_stages",
+    ] {
+        object.remove(key);
+    }
+    if object_tokens(object) <= target {
+        return true;
+    }
+    // `structured_payload` duplicates the ranked public projection and stays
+    // available through the stable context handle.
+    object.remove("structured_payload");
+    if object_tokens(object) <= target {
+        return true;
+    }
+
+    strip_array_object_field(object, "ranked_pivots", "relevance_breakdown");
+    truncate_array_field(object, "verification_commands", 3);
+    if object_tokens(object) <= target {
+        return true;
+    }
+    // Risk notes and the generated overview are commentary on the ranked
+    // items; they give way before any item does. A risk keeps its message,
+    // which names the file.
+    strip_array_object_field(object, "risks", "identity");
+    truncate_array_field(object, "risks", 3);
+    truncate_string_field(object, "overview", 400);
+    if object_tokens(object) <= target {
+        return true;
+    }
+    shorten_array_object_string_field(object, "ranked_pivots", "inclusion_reason", 120);
+    shorten_array_object_string_field(object, "relevant_context", "inclusion_reason", 120);
+    shorten_array_object_string_field(object, "relevant_context", "summary", 120);
+    if object_tokens(object) <= target {
+        return true;
+    }
+    strip_optional_item_detail(object);
+
+    // Shorten the ranked lists from the bottom. Supporting lists yield
+    // before primary ones. The top primary item (pivot or key symbol) is
+    // never removed here; the last supporting item goes before it, because
+    // the primary item is the answer and the rest only supports it.
+    loop {
+        if object_tokens(object) <= target {
+            return true;
+        }
+        let (primary_key, primary_len) = longest_list(object, &PRIMARY_RANKED_LISTS);
+        let (support_key, support_len) = longest_list(object, &SUPPORTING_RANKED_LISTS);
+        let key = if support_len > 1 && support_len >= primary_len {
+            support_key
+        } else if primary_len > 1 {
+            primary_key
+        } else if support_len > 1 || (support_len == 1 && primary_len == 1) {
+            support_key
+        } else {
+            break;
+        };
+        if let Some(items) = object.get_mut(key).and_then(Value::as_array_mut) {
+            items.pop();
+        }
+        let shown =
+            array_field_len(object, "ranked_pivots") + array_field_len(object, "relevant_context");
+        truncate_array_field(object, "stable_handles", shown.max(1));
+    }
+    truncate_array_field(object, "verification_commands", 1);
+    object_tokens(object) <= target
 }
 
 fn rendered_workflow_text_tokens(
@@ -11813,7 +12410,11 @@ fn rendered_workflow_text_tokens(
     bytes.div_ceil(4).max(1)
 }
 
-fn trim_final_workflow_projection(value: &mut Value) {
+/// Final projection trim. With `keep_top_items`, the top ranked pivot and the
+/// top context item survive so the answer still names where to look; without
+/// it (used only when even that cannot fit, or to make room for a lesson) the
+/// ranked lists are removed and `omitted_items` reports them.
+fn trim_final_workflow_projection(value: &mut Value, keep_top_items: bool) {
     let Some(object) = value.as_object_mut() else {
         return;
     };
@@ -11824,11 +12425,765 @@ fn trim_final_workflow_projection(value: &mut Value) {
     object.remove("memory_empty_rationale");
     object.remove("last_completed_stage");
     object.remove("verification_commands");
-    object.remove("ranked_pivots");
-    object.remove("relevant_context");
-    object.remove("stable_handles");
+    if keep_top_items {
+        for key in RANKED_LISTS {
+            truncate_array_field(object, key, 1);
+        }
+        truncate_array_field(object, "stable_handles", 1);
+        strip_array_object_field(object, "ranked_pivots", "relevance_breakdown");
+        strip_optional_item_detail(object);
+    } else {
+        for key in RANKED_LISTS {
+            object.remove(key);
+        }
+        object.remove("stable_handles");
+    }
     truncate_string_field(object, "overview", 48);
 }
+
+/// Last-resort fit, measured on the text the caller receives.
+fn fit_rendered_workflow_projection(
+    value: &mut Value,
+    effective_token_cap: usize,
+    render: WorkflowRenderMode,
+    wire_format: WorkflowWireFormat,
+) {
+    let over = |value: &Value| {
+        rendered_workflow_text_tokens(value, render, wire_format) > effective_token_cap
+    };
+    if !over(value) {
+        return;
+    }
+    let listed_before = ranked_list_totals(value);
+    let finish = |value: &mut Value| {
+        record_omitted_items(value, listed_before);
+        set_workflow_truncated(value);
+        refresh_workflow_approx_tokens(value, render, wire_format);
+    };
+    // Shorten before deleting: keep as many top-ranked items as fit. The
+    // omission report and truncation flag are attached after shrinking, so
+    // leave room for them.
+    let reserve = FINAL_FIT_RESERVE_TOKENS.min(effective_token_cap / 4);
+    shrink_workflow_value(value, effective_token_cap.saturating_sub(reserve));
+    finish(value);
+    if !over(value) {
+        return;
+    }
+    trim_final_workflow_projection(value, true);
+    finish(value);
+    if over(value) {
+        if let Some(object) = value.as_object_mut() {
+            for key in SUPPORTING_RANKED_LISTS {
+                object.remove(key);
+            }
+        }
+        finish(value);
+    }
+    if over(value) {
+        trim_final_workflow_projection(value, false);
+        finish(value);
+    }
+}
+
+/// Governing doc sections returned beside a `prepare_change` code answer.
+const PREPARE_CHANGE_DOC_LIMIT: usize = 3;
+
+fn is_markdown_path(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx")
+}
+
+/// Whether a change request is about the docs themselves (so Markdown files
+/// are edit targets, not reference material).
+fn task_targets_docs(task: &str, entry_files: &[String]) -> bool {
+    if entry_files.iter().any(|file| is_markdown_path(file)) {
+        return true;
+    }
+    let lower = task.to_ascii_lowercase();
+    [".md", "readme", "docs/", "changelog"]
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// Reorder a bundle's files and symbols by reciprocal rank fusion of its own
+/// file order and the text ranking.
+/// Files outside one list get only the other list's term.
+#[cfg(test)]
+fn fuse_bundle_with_text_ranking(
+    bundle: &mut lattice_core::intelligence::TaskBundle,
+    text_ranked: &[&str],
+) {
+    fuse_bundle_with_rankings(bundle, &[text_ranked]);
+}
+
+/// Reciprocal rank fusion of the bundle's own file order with each ranking
+/// in `rankings`; a file outside a ranking gets no term from it.
+fn fuse_bundle_with_rankings(
+    bundle: &mut lattice_core::intelligence::TaskBundle,
+    rankings: &[&[&str]],
+) {
+    if rankings.iter().all(|ranking| ranking.is_empty()) {
+        return;
+    }
+    let primary_len = bundle.primary_files.len();
+    let mut files: Vec<lattice_core::intelligence::FileRecommendation> =
+        std::mem::take(&mut bundle.primary_files);
+    files.append(&mut bundle.secondary_files);
+    let ranks: Vec<HashMap<&str, usize>> = rankings
+        .iter()
+        .map(|ranking| {
+            ranking
+                .iter()
+                .enumerate()
+                .map(|(index, file)| (*file, index + 1))
+                .collect()
+        })
+        .collect();
+    let fused: HashMap<String, f64> = files
+        .iter()
+        .enumerate()
+        .map(|(index, file)| {
+            let mut score = 1.0 / (RRF_K + (index + 1) as f64);
+            for rank in &ranks {
+                if let Some(rank) = rank.get(file.file.as_str()) {
+                    score += 1.0 / (RRF_K + *rank as f64);
+                }
+            }
+            (file.file.clone(), score)
+        })
+        .collect();
+    let score_of = |file: &str| fused.get(file).copied().unwrap_or(0.0);
+    // Stable sorts: ties keep the bundle's own order.
+    files.sort_by(|a, b| {
+        score_of(&b.file)
+            .partial_cmp(&score_of(&a.file))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    bundle.secondary_files = files.split_off(primary_len.min(files.len()));
+    bundle.primary_files = files;
+    bundle.symbols.sort_by(|a, b| {
+        score_of(&b.file)
+            .partial_cmp(&score_of(&a.file))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+}
+
+/// Put the files a change request edits ahead of the tests and examples that
+/// support them, keeping each group's order and the primary list's length.
+fn put_change_targets_first(bundle: &mut lattice_core::intelligence::TaskBundle) {
+    use lattice_core::intelligence::is_supporting_code;
+    let primary_len = bundle.primary_files.len();
+    let mut files = std::mem::take(&mut bundle.primary_files);
+    files.append(&mut bundle.secondary_files);
+    // Stable: `false` (a change target) sorts before `true`.
+    files.sort_by_key(|file| is_supporting_code(&file.file));
+    bundle.secondary_files = files.split_off(primary_len.min(files.len()));
+    bundle.primary_files = files;
+    bundle
+        .symbols
+        .sort_by_key(|symbol| is_supporting_code(&symbol.file));
+}
+
+/// Move exact hits to the front of the bundle's symbols and files, in order,
+/// adding any the ranking did not reach. Each carries evidence naming how it
+/// matched, so an agent can see why it leads.
+fn pin_exact_hits(
+    bundle: &mut lattice_core::intelligence::TaskBundle,
+    hits: &[lattice_core::intelligence::ExactHit],
+) {
+    use lattice_core::intelligence::{ExactKind, FileRecommendation, SymbolRecommendation};
+    if hits.is_empty() {
+        return;
+    }
+    let mut pinned_symbols = Vec::with_capacity(hits.len());
+    let mut pinned_files: Vec<FileRecommendation> = Vec::new();
+    for hit in hits {
+        let evidence = match hit.kind {
+            ExactKind::Name => format!("exact name match `{}`", hit.matched),
+            ExactKind::Text => format!("contains the exact text at line {}", hit.line),
+            ExactKind::Route => format!(
+                "handles or calls route `{}` at line {}",
+                hit.matched, hit.line
+            ),
+            ExactKind::Path => format!("in module `{}`", hit.matched),
+        };
+        let existing = bundle.symbols.iter().position(|symbol| {
+            symbol.file == hit.file && Some(symbol.symbol.as_str()) == hit.symbol.as_deref()
+        });
+        let mut symbol = match existing {
+            Some(index) => bundle.symbols.remove(index),
+            None => SymbolRecommendation {
+                symbol: hit.symbol.clone().unwrap_or_else(|| hit.file.clone()),
+                symbol_handle: None,
+                kind: hit.symbol_kind.clone(),
+                file: hit.file.clone(),
+                line: hit.line,
+                role: "exact".to_string(),
+                score: 0.0,
+                confidence_band: "high".to_string(),
+                evidence: Vec::new(),
+            },
+        };
+        symbol.line = hit.line;
+        symbol.confidence_band = "high".to_string();
+        symbol.evidence.retain(|item| !item.starts_with("exact "));
+        symbol.evidence.insert(0, evidence.clone());
+        pinned_symbols.push(symbol);
+
+        if pinned_files.iter().any(|file| file.file == hit.file) {
+            continue;
+        }
+        let from_primary = bundle
+            .primary_files
+            .iter()
+            .position(|file| file.file == hit.file);
+        let from_secondary = bundle
+            .secondary_files
+            .iter()
+            .position(|file| file.file == hit.file);
+        let mut file = match (from_primary, from_secondary) {
+            (Some(index), _) => bundle.primary_files.remove(index),
+            (None, Some(index)) => bundle.secondary_files.remove(index),
+            (None, None) => FileRecommendation {
+                file: hit.file.clone(),
+                score: 0.0,
+                confidence_band: "high".to_string(),
+                evidence: Vec::new(),
+                reasons: Vec::new(),
+            },
+        };
+        file.confidence_band = "high".to_string();
+        file.reasons.retain(|reason| !reason.starts_with("exact "));
+        file.reasons.insert(0, evidence);
+        pinned_files.push(file);
+    }
+    pinned_symbols.append(&mut bundle.symbols);
+    bundle.symbols = pinned_symbols;
+    pinned_files.append(&mut bundle.primary_files);
+    bundle.primary_files = pinned_files;
+}
+
+/// Largest indexed file read whole for an exact-text lookup.
+const EXACT_SOURCE_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Reads an indexed file's source for exact-text lookups of text that no
+/// symbol body holds. Paths are the graph's workspace-relative paths.
+fn workspace_source_reader(root: &Path) -> impl Fn(&str) -> Option<String> + '_ {
+    move |file: &str| {
+        let path = root.join(file);
+        let metadata = std::fs::metadata(&path).ok()?;
+        if !metadata.is_file() || metadata.len() > EXACT_SOURCE_MAX_BYTES {
+            return None;
+        }
+        std::fs::read_to_string(path).ok()
+    }
+}
+
+/// Put exact hits at the front of a context capsule's pivots, at grep's line,
+/// replacing the same symbol where the ranking already found it.
+fn pin_exact_hits_in_capsule(
+    capsule: &mut lattice_core::query::ContextCapsule,
+    hits: &[lattice_core::intelligence::ExactHit],
+) {
+    use lattice_core::intelligence::ExactKind;
+    if hits.is_empty() {
+        return;
+    }
+    let top = capsule
+        .pivots
+        .iter()
+        .map(|pivot| pivot.score)
+        .fold(1.0_f64, f64::max);
+    let mut pinned = Vec::with_capacity(hits.len());
+    for (rank, hit) in hits.iter().enumerate() {
+        let symbol = hit.symbol.clone().unwrap_or_else(|| hit.file.clone());
+        let existing = capsule
+            .pivots
+            .iter()
+            .position(|pivot| pivot.file == hit.file && pivot.symbol == symbol);
+        let source = existing
+            .map(|index| capsule.pivots.remove(index).source)
+            .unwrap_or_default();
+        capsule
+            .context
+            .retain(|node| !(node.file == hit.file && node.symbol == symbol));
+        pinned.push(lattice_core::query::PivotNode {
+            symbol,
+            kind: hit.symbol_kind.clone(),
+            file: hit.file.clone(),
+            line: hit.line,
+            source,
+            score: top + 1.0 - rank as f64 * 0.01,
+            reason: match hit.kind {
+                ExactKind::Name => format!("exact name match `{}`", hit.matched),
+                ExactKind::Text => format!("contains the exact text at line {}", hit.line),
+                ExactKind::Route => format!(
+                    "handles or calls route `{}` at line {}",
+                    hit.matched, hit.line
+                ),
+                ExactKind::Path => format!("in module `{}`", hit.matched),
+            },
+        });
+    }
+    pinned.append(&mut capsule.pivots);
+    capsule.pivots = pinned;
+}
+
+/// Whether to run the search an agent would run next. Only an exact answer
+/// is sure: on Eagle, 6 of 29 answers whose top file both rankings agreed on
+/// still missed the file.
+fn search_fallback_needed(confidence: &Value) -> bool {
+    confidence["level"].as_str() != Some("exact")
+}
+
+/// The search that ran for an unsure answer, as returned to the agent.
+fn search_fallback_value(found: &lattice_core::intelligence::GrepFallback) -> Value {
+    json!({
+        "ran": found.command,
+        "words": found.words,
+        "files_searched": found.files_searched,
+        "note": "run by Lattice because the answer is not sure; files ranked by how many of the words they contain",
+        "results": found.files.iter().map(|hit| json!({
+            "file": hit.file,
+            "words": hit.words,
+            "matches": hit.matches,
+            "lines": hit.lines.iter().map(|(line, text)| json!({"line": line, "text": text})).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Re-derive what describes the answer from its final order: the tests (for
+/// the top files, ranked) and the overview (where to start and why). Both
+/// were computed for the files before fusion and exact pinning, so they
+/// could name a file the answer no longer leads with.
+fn describe_final_answer(
+    bundle: &mut lattice_core::intelligence::TaskBundle,
+    graph: &CodeGraph,
+    rules: &[lattice_core::intelligence::ProjectRule],
+) {
+    let top_files: Vec<String> = bundle
+        .symbols
+        .iter()
+        .map(|symbol| symbol.file.clone())
+        .chain(bundle.primary_files.iter().map(|file| file.file.clone()))
+        .fold(Vec::new(), |mut files, file| {
+            if !files.contains(&file) {
+                files.push(file);
+            }
+            files
+        })
+        .into_iter()
+        .take(3)
+        .collect();
+    if top_files.is_empty() {
+        return;
+    }
+    let top_symbols: Vec<String> = bundle
+        .symbols
+        .iter()
+        .take(3)
+        .map(|symbol| symbol.symbol.clone())
+        .collect();
+    let limit = bundle.tests.len().max(3);
+    let selected = lattice_core::intelligence::find_relevant_tests(
+        graph,
+        &top_files,
+        &top_symbols,
+        None,
+        rules,
+        limit,
+    );
+    if !selected.tests.is_empty() {
+        bundle.tests = selected.tests;
+    }
+
+    let start = match bundle.symbols.first() {
+        Some(symbol) => {
+            // Internal one-word labels ("capsule", "pivot") explain nothing to
+            // an agent; the first reason written as a phrase does.
+            let why = symbol
+                .evidence
+                .iter()
+                .find(|reason| reason.contains(' '))
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_default();
+            format!(
+                "Start at `{}:{}` `{}`{why}.",
+                symbol.file, symbol.line, symbol.symbol
+            )
+        }
+        None => format!("Start at `{}`.", top_files[0]),
+    };
+    let also: Vec<String> = top_files
+        .iter()
+        .filter(|file| Some(file.as_str()) != bundle.symbols.first().map(|s| s.file.as_str()))
+        .take(2)
+        .map(|file| format!("`{file}`"))
+        .collect();
+    bundle.overview = if also.is_empty() {
+        start
+    } else {
+        format!("{start} Then {}.", also.join(" and "))
+    };
+}
+
+/// Give every listed symbol a reason. Items the ranking reached without
+/// recorded evidence get the factual one: the file-text words they matched, a
+/// symbol-name match, or a code-graph relation.
+fn fill_missing_evidence(
+    bundle: &mut lattice_core::intelligence::TaskBundle,
+    text_hits: &[lattice_core::intelligence::FileTextHit],
+) {
+    for symbol in bundle
+        .symbols
+        .iter_mut()
+        .filter(|symbol| symbol.evidence.is_empty())
+    {
+        let reason = match text_hits.iter().find(|hit| hit.file == symbol.file) {
+            Some(hit) if !hit.matched.is_empty() => format!(
+                "file text matches {}",
+                hit.matched
+                    .iter()
+                    .take(4)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            _ if symbol.role == "pivot" => "symbol name matches the request".to_string(),
+            _ => "related to the top matches through the code graph".to_string(),
+        };
+        symbol.evidence.push(reason);
+    }
+}
+
+/// How sure the answer is, from evidence an agent can check:
+/// - `exact`: a named symbol or verbatim text was found and leads;
+/// - `strong`: the top file is in the top 3 of both independent rankings
+///   (symbol names and file text);
+/// - `weak`: there are results but the two rankings disagree on the top;
+/// - `none`: no code was found.
+///
+/// Every level but `exact` carries a grep command for the request's words.
+fn answer_confidence(
+    bundle: &lattice_core::intelligence::TaskBundle,
+    name_ranked: &[String],
+    text_hits: &[lattice_core::intelligence::FileTextHit],
+    exact: &[lattice_core::intelligence::ExactHit],
+    query: &str,
+) -> Value {
+    use lattice_core::intelligence::ExactKind;
+    if let Some(hit) = exact.first() {
+        let reason = match hit.kind {
+            ExactKind::Name => format!(
+                "exact name match `{}` at {}:{}",
+                hit.matched, hit.file, hit.line
+            ),
+            ExactKind::Text => format!("exact text found at {}:{}", hit.file, hit.line),
+            ExactKind::Route => {
+                format!("route `{}` found at {}:{}", hit.matched, hit.file, hit.line)
+            }
+            ExactKind::Path => format!("module `{}` is {}", hit.matched, hit.file),
+        };
+        return json!({"level": "exact", "reason": reason});
+    }
+    let top = bundle
+        .symbols
+        .first()
+        .map(|symbol| symbol.file.clone())
+        .or_else(|| bundle.primary_files.first().map(|file| file.file.clone()));
+    let fallback = grep_fallback(text_hits, query);
+    let Some(top) = top else {
+        return json!({
+            "level": "none",
+            "reason": "no code matched the request",
+            "fallback": fallback,
+        });
+    };
+    let by_names = name_ranked.iter().take(3).any(|file| *file == top);
+    let by_text = text_hits.iter().take(3).any(|hit| hit.file == top);
+    if by_names && by_text {
+        return json!({
+            "level": "strong",
+            "reason": format!("{top} is in the top 3 by both symbol names and file text"),
+        });
+    }
+    json!({
+        "level": "weak",
+        "reason": format!(
+            "the symbol-name and file-text rankings disagree on the top file ({top} is in the top 3 by {})",
+            if by_names { "names only" } else if by_text { "file text only" } else { "neither" }
+        ),
+        "fallback": fallback,
+    })
+}
+
+/// A strong answer must also be confirmed by the independent text search:
+/// the top file has to be in the search's top 3. Otherwise it is weak.
+fn confirm_with_search(
+    confidence: &mut Value,
+    top: Option<&str>,
+    found: &lattice_core::intelligence::GrepFallback,
+) {
+    if confidence["level"].as_str() != Some("strong") {
+        return;
+    }
+    let Some(top) = top else {
+        return;
+    };
+    let rank = found
+        .files
+        .iter()
+        .position(|hit| hit.file == top)
+        .map(|at| at + 1);
+    let reason = confidence["reason"].as_str().unwrap_or("").to_string();
+    let Some(object) = confidence.as_object_mut() else {
+        return;
+    };
+    match rank {
+        Some(rank) if rank <= 3 => {
+            object.insert(
+                "reason".into(),
+                json!(format!("{reason}, and the text search ranks it {rank}")),
+            );
+        }
+        Some(rank) => {
+            object.insert("level".into(), json!("weak"));
+            object.insert(
+                "reason".into(),
+                json!(format!("{reason}, but the text search ranks it {rank}")),
+            );
+        }
+        None => {
+            object.insert("level".into(), json!("weak"));
+            object.insert(
+                "reason".into(),
+                json!(format!(
+                    "{reason}, but it is not in the text search results"
+                )),
+            );
+        }
+    }
+}
+
+/// A grep command for the request's rarest matched words, for answers that
+/// are not sure.
+fn grep_fallback(text_hits: &[lattice_core::intelligence::FileTextHit], query: &str) -> String {
+    let mut words: Vec<String> = text_hits
+        .first()
+        .map(|hit| hit.matched.iter().take(3).cloned().collect())
+        .unwrap_or_default();
+    if words.is_empty() {
+        let mut candidates: Vec<&str> = query
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|word| word.len() >= 5)
+            .collect();
+        candidates.sort_by_key(|word| std::cmp::Reverse(word.len()));
+        words = candidates.into_iter().take(3).map(str::to_string).collect();
+    }
+    let patterns: Vec<String> = words.iter().map(|word| format!("-e '{word}'")).collect();
+    format!("rg -n -i {}", patterns.join(" "))
+}
+
+/// The usual reciprocal-rank-fusion constant.
+const RRF_K: f64 = 60.0;
+
+/// Text-ranked files added to the code query: the first enter as pivots, the
+/// next as supporting context. Scores are relative to the top text match, so
+/// agreement with the name ranking adds up and a weak text match stays weak.
+const TEXT_RANKED_PIVOT_FILES: usize = 2;
+const TEXT_RANKED_CONTEXT_FILES: usize = 3;
+const TEXT_RANKED_MAX_SCORE: f64 = 1.0;
+
+/// Symbols the embedding search returns for one request.
+const SEMANTIC_FUSION_SYMBOLS: usize = 80;
+/// Files from the embedding ranking added to the capsule as context.
+const SEMANTIC_FUSION_FILES: usize = 8;
+
+/// On unless `LATTICE_SEMANTIC_FUSION` is `0`/`false`/`no`/`off`. Without
+/// stored vectors (background vector sync is opt-in) the search returns
+/// nothing and the answer is unchanged.
+fn semantic_fusion_enabled() -> bool {
+    !matches!(
+        std::env::var("LATTICE_SEMANTIC_FUSION").ok().as_deref(),
+        Some("0" | "false" | "no" | "off")
+    )
+}
+
+/// Files in order of their nearest symbol to the request embedding, docs left
+/// out. The best symbol of each of the first `SEMANTIC_FUSION_FILES` joins the
+/// capsule as context, so a file no word matched can still be ranked.
+fn add_semantic_ranked_code(
+    capsule: &mut lattice_core::query::ContextCapsule,
+    graph: &lattice_core::graph::CodeGraph,
+    hits: &[lattice_core::storage::VectorSearchResult],
+) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    for (name, file, byte_offset, similarity) in hits {
+        let lower = file.to_ascii_lowercase();
+        if lower.ends_with(".md") || lower.ends_with(".mdx") || lower.ends_with(".markdown") {
+            continue;
+        }
+        if files.iter().any(|kept| kept == file) {
+            continue;
+        }
+        files.push(file.clone());
+        if files.len() > SEMANTIC_FUSION_FILES {
+            continue;
+        }
+        let id = lattice_core::symbols::SymbolId {
+            file: file.clone(),
+            name: name.clone(),
+            byte_offset: *byte_offset,
+        };
+        let Some(node) = graph.get_node(&id) else {
+            continue;
+        };
+        capsule.context.push(lattice_core::query::ContextNode {
+            symbol: node.name.clone(),
+            kind: node.kind.short_code().to_string(),
+            file: node.file.clone(),
+            line: node.line,
+            skeleton: String::new(),
+            relationship: format!("embedding similarity {similarity:.2}"),
+            score: (*similarity as f64).clamp(0.0, 1.0) * TEXT_RANKED_MAX_SCORE,
+        });
+    }
+    files
+}
+
+fn add_text_ranked_code(
+    capsule: &mut lattice_core::query::ContextCapsule,
+    hits: &[lattice_core::intelligence::FileTextHit],
+) {
+    let Some(top) = hits
+        .first()
+        .map(|hit| hit.score)
+        .filter(|score| *score > 0.0)
+    else {
+        return;
+    };
+    for (rank, hit) in hits.iter().enumerate() {
+        let Some(symbol) = hit.best_symbol.clone() else {
+            continue;
+        };
+        let score = TEXT_RANKED_MAX_SCORE * hit.score / top;
+        let reason = format!(
+            "file text matches {}",
+            hit.matched
+                .iter()
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if rank < TEXT_RANKED_PIVOT_FILES {
+            capsule.pivots.push(lattice_core::query::PivotNode {
+                symbol,
+                kind: hit.best_kind.clone(),
+                file: hit.file.clone(),
+                line: hit.best_line,
+                source: String::new(),
+                score,
+                reason,
+            });
+        } else {
+            capsule.context.push(lattice_core::query::ContextNode {
+                symbol,
+                kind: hit.best_kind.clone(),
+                file: hit.file.clone(),
+                line: hit.best_line,
+                skeleton: String::new(),
+                relationship: reason,
+                score,
+            });
+        }
+    }
+}
+
+/// Code symbols named by the top governing doc sections, added to the code
+/// query's context at a moderate score (not as anchors): at most
+/// `DOC_REFERENCED_CODE_LIMIT`, from the top `DOC_REFERENCED_SECTIONS`
+/// sections, no tests and no docs.
+const DOC_REFERENCED_SECTIONS: usize = 2;
+const DOC_REFERENCED_CODE_LIMIT: usize = 4;
+const DOC_REFERENCED_CODE_SCORE: f64 = 0.5;
+
+fn add_doc_referenced_code(
+    capsule: &mut lattice_core::query::ContextCapsule,
+    report: &lattice_core::intelligence::DocsCapsule,
+) {
+    let top_sections: Vec<String> = report
+        .docs
+        .iter()
+        .take(DOC_REFERENCED_SECTIONS)
+        .map(|doc| format!("{}:{}", doc.file, doc.symbol))
+        .collect();
+    let referenced = report
+        .related_symbols
+        .iter()
+        .filter(|symbol| {
+            symbol
+                .mentioned_from
+                .iter()
+                .any(|source| top_sections.contains(source))
+        })
+        .filter(|symbol| !is_markdown_path(&symbol.file) && !is_test_path(&symbol.file))
+        .take(DOC_REFERENCED_CODE_LIMIT);
+    for symbol in referenced {
+        let already = capsule
+            .pivots
+            .iter()
+            .any(|pivot| pivot.file == symbol.file && pivot.symbol == symbol.symbol)
+            || capsule
+                .context
+                .iter()
+                .any(|node| node.file == symbol.file && node.symbol == symbol.symbol);
+        if already {
+            continue;
+        }
+        capsule.context.push(lattice_core::query::ContextNode {
+            symbol: symbol.symbol.clone(),
+            kind: symbol.kind.clone(),
+            file: symbol.file.clone(),
+            line: symbol.line,
+            skeleton: String::new(),
+            relationship: format!(
+                "named by governing doc {}",
+                symbol.mentioned_from.first().cloned().unwrap_or_default()
+            ),
+            score: DOC_REFERENCED_CODE_SCORE,
+        });
+    }
+}
+
+fn is_test_path(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    lower.contains("/tests/")
+        || lower.starts_with("tests/")
+        || lower.contains("/test_")
+        || lower.starts_with("test_")
+        || lower.contains(".test.")
+        || lower.contains(".spec.")
+        || lower.contains("_test.")
+}
+
+/// File-path scoring can still rank a Markdown file as a code target; the
+/// docs ranker owns docs in a `prepare_change` answer.
+fn remove_markdown_from_bundle(bundle: &mut lattice_core::intelligence::TaskBundle) {
+    bundle
+        .primary_files
+        .retain(|file| !is_markdown_path(&file.file));
+    bundle
+        .secondary_files
+        .retain(|file| !is_markdown_path(&file.file));
+    bundle
+        .symbols
+        .retain(|symbol| !is_markdown_path(&symbol.file));
+}
+
+/// Tokens `fit_rendered_workflow_projection` keeps free for the
+/// `omitted_items` report and truncation flag it attaches after shrinking.
+const FINAL_FIT_RESERVE_TOKENS: usize = 48;
 
 fn set_workflow_truncated(value: &mut Value) {
     if let Some(object) = value.as_object_mut() {
@@ -13606,6 +14961,78 @@ mod tests {
         assert_eq!(seeded[0]["content"], "prior repo pattern");
     }
 
+    /// Round 3: the text ranker alone found the right file in the top 5 for
+    /// 45 of 52 dev prompts, but the bundle found it for 44: text-ranked files
+    /// at rank 3-5 entered only as supporting context and name-matched pivots
+    /// outranked them. Reciprocal rank fusion of the bundle's file order and
+    /// the text order lets agreement between the two signals win.
+    #[test]
+    fn bundle_files_and_symbols_follow_the_fused_name_and_text_ranking() {
+        let file = |name: &str| FileRecommendation {
+            file: name.to_string(),
+            score: 1.0,
+            confidence_band: "medium".to_string(),
+            evidence: Vec::new(),
+            reasons: Vec::new(),
+        };
+        let symbol = |name: &str, file: &str| SymbolRecommendation {
+            symbol: name.to_string(),
+            symbol_handle: None,
+            kind: "fn".to_string(),
+            file: file.to_string(),
+            line: 1,
+            role: "pivot".to_string(),
+            score: 1.0,
+            confidence_band: "medium".to_string(),
+            evidence: Vec::new(),
+        };
+        let mut bundle = TaskBundle {
+            query: String::new(),
+            intent: QueryIntent::FixBug,
+            overview: String::new(),
+            suggested_expand: None,
+            primary_files: vec![file("a.py"), file("b.py")],
+            secondary_files: vec![file("c.py"), file("d.py")],
+            symbols: vec![
+                symbol("a1", "a.py"),
+                symbol("b1", "b.py"),
+                symbol("c1", "c.py"),
+                symbol("a2", "a.py"),
+            ],
+            tests: Vec::new(),
+            test_gaps: Vec::new(),
+            matched_rules: Vec::new(),
+            memories: Vec::new(),
+            memory_highlights: Vec::new(),
+            risks: Vec::new(),
+            rationale: Vec::new(),
+            stats: None,
+        };
+        let text = ["c.py", "e.py", "b.py"];
+
+        super::fuse_bundle_with_text_ranking(&mut bundle, &text);
+
+        let files: Vec<&str> = bundle
+            .primary_files
+            .iter()
+            .chain(&bundle.secondary_files)
+            .map(|f| f.file.as_str())
+            .collect();
+        // b: 1/62 + 1/63; c: 1/63 + 1/61; a: 1/61 only; d: 1/64 only.
+        assert_eq!(files, vec!["c.py", "b.py", "a.py", "d.py"]);
+        assert_eq!(
+            bundle.primary_files.len(),
+            2,
+            "the primary/secondary split keeps its size"
+        );
+        let symbols: Vec<&str> = bundle.symbols.iter().map(|s| s.symbol.as_str()).collect();
+        assert_eq!(
+            symbols,
+            vec!["c1", "b1", "a1", "a2"],
+            "symbols follow their file, stable within it"
+        );
+    }
+
     #[test]
     fn test_seed_from_task_bundle_includes_stable_and_legacy_handles() {
         let symbol_handle = SymbolId {
@@ -14259,6 +15686,1026 @@ mod tests {
         super::synchronize_nested_workflow_memories(&mut value);
         assert!(!value.to_string().contains("shown content"));
         assert!(!value.to_string().contains("shown full content"));
+    }
+
+    /// A workflow value shaped like a real prepare_change bundle: six ranked
+    /// pivots and six context items (each carrying a relevance breakdown), plus
+    /// large duplicated audit and legacy projections.
+    fn oversized_workflow_value() -> Value {
+        let pivot = |i: usize| {
+            json!({
+                "identity": {"kind": "LegacyHandle", "value": format!("symbol_id:sym_{i}")},
+                "kind": "symbol",
+                "label": format!("sym_{i}"),
+                "file": format!("src/module_{i}.py"),
+                "symbol": format!("sym_{i}"),
+                "line": i + 1,
+                "score": 1.0 - i as f64 / 10.0,
+                "inclusion_reason": "matches exact symbol phrase",
+                "relevance_breakdown": {
+                    "explanation": "x".repeat(240),
+                    "ranking_signals": {"exact_identifier_match": 0.9, "graph_proximity_to_anchors": 0.8}
+                }
+            })
+        };
+        let context = |i: usize| {
+            json!({
+                "identity": {"kind": "File", "value": {"repo_relative_path": format!("src/ctx_{i}.py")}},
+                "kind": "file",
+                "label": format!("src/ctx_{i}.py"),
+                "file": format!("src/ctx_{i}.py"),
+                "summary": "supporting symbol",
+                "inclusion_reason": "supporting symbol"
+            })
+        };
+        json!({
+            "overview": "Found 6 ranked pivots and 6 supporting context items.",
+            "ranked_pivots": (0..6).map(pivot).collect::<Vec<_>>(),
+            "relevant_context": (0..6).map(context).collect::<Vec<_>>(),
+            "stable_handles": (0..6).map(|i| format!("file_id:src/module_{i}.py")).collect::<Vec<_>>(),
+            "verification_commands": (0..6).map(|i| format!("pytest tests/test_{i}.py")).collect::<Vec<_>>(),
+            "event_episodes": [{"summary": "e".repeat(800)}],
+            "workflow_record": {"inputs": "w".repeat(1600)},
+            "render_choice": {"mode": "full", "reason": "requested"},
+            "structured_payload": {"primary_files": [], "notes": "p".repeat(12_000)}
+        })
+    }
+
+    fn test_run_metadata() -> super::WorkflowRunMetadata {
+        super::WorkflowRunMetadata {
+            delivery_mode: "full".to_string(),
+            wire_format: "standard".to_string(),
+            single_anchor_used: false,
+            _mode_reason: String::new(),
+            semantic_fallback_used: false,
+            outcome_memory_reuse_count: 0,
+        }
+    }
+
+    /// D1 (Eagle evaluation): an over-cap answer was cut to ONE pivot and ONE
+    /// context item and re-labelled `tiny`, even when the caller asked for
+    /// `budget: full`, because the ranked lists were truncated before the
+    /// duplicated audit/legacy projections were dropped. Dropping the
+    /// duplicates alone fits here, so the caller must keep the ranked answer
+    /// and the budget it asked for.
+    #[test]
+    fn over_cap_answer_sheds_duplicates_before_cutting_the_ranked_lists() {
+        let mut value = oversized_workflow_value();
+        let mut metadata = test_run_metadata();
+        let (budget, truncated) = super::fit_workflow_value_to_cap(
+            "prepare_change",
+            &mut value,
+            super::WorkflowBudget::Full,
+            super::FULL_WORKFLOW_TOKEN_CAP,
+            super::SessionPruningProfile::default(),
+            &mut metadata,
+        );
+
+        assert!(
+            truncated,
+            "duplicates were removed, so the answer is truncated"
+        );
+        assert_eq!(
+            budget.as_str(),
+            "full",
+            "an explicit full budget must be honoured"
+        );
+        assert!(value.get("structured_payload").is_none());
+        assert!(value.get("workflow_record").is_none());
+        assert_eq!(
+            value["ranked_pivots"].as_array().map(Vec::len),
+            Some(6),
+            "{value}"
+        );
+        assert_eq!(
+            value["relevant_context"].as_array().map(Vec::len),
+            Some(6),
+            "{value}"
+        );
+        assert!(super::approx_value_tokens(&value) <= super::FULL_WORKFLOW_TOKEN_CAP);
+    }
+
+    /// When even the de-duplicated answer is over cap, the ranked lists are
+    /// shortened from the bottom, never emptied, and the shortfall is stated.
+    #[test]
+    fn over_cap_ranked_lists_are_shortened_from_the_bottom_and_the_shortfall_reported() {
+        let mut value = oversized_workflow_value();
+        let mut metadata = test_run_metadata();
+        let cap = 700;
+        let (_, truncated) = super::fit_workflow_value_to_cap(
+            "prepare_change",
+            &mut value,
+            super::WorkflowBudget::Compact,
+            cap,
+            super::SessionPruningProfile::default(),
+            &mut metadata,
+        );
+
+        assert!(truncated);
+        let pivots = value["ranked_pivots"].as_array().expect("pivots kept");
+        assert!(
+            pivots.len() >= 2,
+            "more than one pivot should fit in 700 tokens: {value}"
+        );
+        assert_eq!(
+            pivots[0]["symbol"], "sym_0",
+            "the top-ranked pivot is kept first"
+        );
+        let shown_pivots = pivots.len() as u64;
+        assert_eq!(
+            value["omitted_items"]["ranked_pivots"].as_u64(),
+            Some(6 - shown_pivots),
+            "the overview says 6; the shortfall must be explicit: {value}"
+        );
+        assert!(super::approx_value_tokens(&value) <= cap);
+    }
+
+    /// D2 (Eagle evaluation): when the rendered text was over cap at the last
+    /// step, every ranked item was deleted while the overview still said
+    /// "Found N ranked pivots". The last-resort fit must keep the top item.
+    #[test]
+    fn last_resort_fit_keeps_the_top_ranked_item() {
+        let mut value = oversized_workflow_value();
+        if let Some(object) = value.as_object_mut() {
+            object.remove("structured_payload");
+            object.remove("workflow_record");
+            object.remove("event_episodes");
+        }
+        super::fit_rendered_workflow_projection(
+            &mut value,
+            600,
+            super::WorkflowRenderMode::Json,
+            super::WorkflowWireFormat::Standard,
+        );
+        let pivots = value["ranked_pivots"].as_array().expect("top pivot kept");
+        assert!(!pivots.is_empty());
+        assert_eq!(pivots[0]["symbol"], "sym_0");
+        assert!(
+            super::rendered_workflow_text_tokens(
+                &value,
+                super::WorkflowRenderMode::Json,
+                super::WorkflowWireFormat::Standard
+            ) <= 600
+        );
+        assert!(value["relevant_context"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty()));
+    }
+
+    /// Eagle re-run: at the CLI's 260-token cap the answer came back with no
+    /// pivots, although the top pivot alone fits. Shrinking always kept one
+    /// supporting-context item, `omitted_items` was attached after the fit and
+    /// pushed it back over, and the next fallback deleted every ranked item.
+    /// A second fit stage also overwrote the first stage's omitted counts.
+    #[test]
+    fn tight_cap_keeps_the_top_pivot_over_supporting_context_and_counts_all_omissions() {
+        let render = super::WorkflowRenderMode::Json;
+        let wire = super::WorkflowWireFormat::Standard;
+        let mut value = oversized_workflow_value();
+        if let Some(object) = value.as_object_mut() {
+            object.remove("structured_payload");
+            object.remove("workflow_record");
+            object.remove("event_episodes");
+        }
+
+        // The smallest useful answer: the top pivot and the omission report.
+        let mut top_only = value.clone();
+        if let Some(object) = top_only.as_object_mut() {
+            let mut pivot = object["ranked_pivots"][0].clone();
+            pivot.as_object_mut().unwrap().remove("relevance_breakdown");
+            object.insert("ranked_pivots".into(), json!([pivot]));
+            object.insert("relevant_context".into(), json!([]));
+            object.insert("stable_handles".into(), json!(["file_id:src/module_0.py"]));
+            object.insert(
+                "verification_commands".into(),
+                json!(["pytest tests/test_0.py"]),
+            );
+            object.remove("render_choice");
+            object.insert(
+                "omitted_items".into(),
+                json!({"ranked_pivots": 5, "relevant_context": 6,
+                       "reason": "response budget; expand the context_handle for the rest"}),
+            );
+            object.insert("truncated".into(), json!(true));
+        }
+        let cap = super::rendered_workflow_text_tokens(&top_only, render, wire) + 20;
+
+        super::fit_rendered_workflow_projection(&mut value, 600, render, wire);
+        super::fit_rendered_workflow_projection(&mut value, cap, render, wire);
+
+        assert!(super::rendered_workflow_text_tokens(&value, render, wire) <= cap);
+        let pivots = value["ranked_pivots"]
+            .as_array()
+            .unwrap_or_else(|| panic!("top pivot must survive a {cap}-token cap: {value}"));
+        assert_eq!(pivots.len(), 1, "{value}");
+        assert_eq!(pivots[0]["symbol"], "sym_0");
+        assert_eq!(value["omitted_items"]["ranked_pivots"], 5, "{value}");
+        assert_eq!(value["omitted_items"]["relevant_context"], 6, "{value}");
+    }
+
+    /// Eagle re-run: `lattice context --json` (subsystem mode, 260-token cap)
+    /// failed with "cannot fit the requested 260-token budget" on every call.
+    /// Subsystem answers carry `key_symbols` / `key_files` / `tests`, which no
+    /// fit stage shortened, so even the tiny shape stayed near 380 tokens.
+    #[test]
+    fn subsystem_answer_fits_a_tight_cap_keeping_its_top_key_symbol() {
+        let render = super::WorkflowRenderMode::Json;
+        let wire = super::WorkflowWireFormat::Standard;
+        let symbol = |i: usize| {
+            json!({
+                "confidence_band": "high",
+                "file": format!("server/src/pkg/module_{i}.py"),
+                "line": 10 + i,
+                "role": "file_reference",
+                "summary": "file-local function anchor in module",
+                "symbol": format!("sym_{i}"),
+                "symbol_handle": format!(
+                    "symbol_id:{{\"byte_offset\":{i},\"file\":\"server/src/pkg/module_{i}.py\",\"name\":\"sym_{i}\"}}"
+                )
+            })
+        };
+        let file = |i: usize| {
+            json!({"confidence_band": "low", "file": format!("server/src/pkg/module_{i}.py"),
+                   "summary": "source module for pkg", "why": "shares 2 path token(s) with the query"})
+        };
+        let test = |i: usize| {
+            json!({"confidence": 27.0, "confidence_band": "high", "evidence": ["graph", "direct_symbol"],
+                   "file": format!("server/tests/test_{i}.py"),
+                   "reasons": ["directly depends on 2 likely source file(s)"]})
+        };
+        let mut value = json!({
+            "agent_retrieval_contract": {"next_action": "Expand `symbol_id:sym_0`"},
+            "context_handle": "ctx-test",
+            "context_origin": "summarize_subsystem",
+            "overview": "Start with `sym_0`.",
+            "key_symbols": (0..4).map(symbol).collect::<Vec<_>>(),
+            "key_files": (0..4).map(file).collect::<Vec<_>>(),
+            "tests": (0..4).map(test).collect::<Vec<_>>(),
+            "suggested_expand": {"focus": "symbol_id:sym_0", "reason": "Expand the lead symbol."}
+        });
+        let mut top_only = value.clone();
+        if let Some(object) = top_only.as_object_mut() {
+            object.insert("key_symbols".into(), json!([symbol(0)]));
+            object.remove("key_files");
+            object.remove("tests");
+            object.insert(
+                "omitted_items".into(),
+                json!({"key_symbols": 3, "key_files": 4, "tests": 4,
+                       "reason": "response budget; expand the context_handle for the rest"}),
+            );
+            object.insert("truncated".into(), json!(true));
+        }
+        let cap = super::rendered_workflow_text_tokens(&top_only, render, wire) + 20;
+
+        super::fit_rendered_workflow_projection(&mut value, cap, render, wire);
+
+        assert!(
+            super::rendered_workflow_text_tokens(&value, render, wire) <= cap,
+            "must fit {cap}: {value}"
+        );
+        let symbols = value["key_symbols"]
+            .as_array()
+            .unwrap_or_else(|| panic!("top key symbol must survive: {value}"));
+        assert_eq!(symbols[0]["symbol"], "sym_0", "{value}");
+        assert_eq!(value["omitted_items"]["key_symbols"], 3, "{value}");
+    }
+
+    /// Eagle re-run, case 5 long: default `prepare_change` (tiny, 260 tokens)
+    /// delivered no pivots because one pivot with its per-item relevance
+    /// handles was just over the cap. Those handles are optional detail; the
+    /// pivot is the answer.
+    #[test]
+    fn tight_cap_drops_per_item_relevance_detail_before_the_top_pivot() {
+        let render = super::WorkflowRenderMode::Json;
+        let wire = super::WorkflowWireFormat::Standard;
+        let pivot = |i: usize| {
+            json!({
+                "file": "docs/architecture/identity-store.md",
+                "identity": {"kind": "LegacyHandle", "value": format!(
+                    "symbol_id:{{\"byte_offset\":{i},\"file\":\"docs/architecture/identity-store.md\",\"name\":\"Identity Store {i}\"}}"
+                )},
+                "inclusion_reason": "",
+                "kind": "symbol",
+                "label": format!("Identity Store {i}"),
+                "line": 1 + i,
+                "relevance_detail_focus": format!("relevance:pivot:{i}"),
+                "relevance_detail_handle": format!("ctx-18e8ef2f12ee34c8-{i:03}"),
+                "score": 9.5,
+                "symbol": format!("Identity Store {i}")
+            })
+        };
+        let mut value = json!({
+            "context_handle": "ctx-18e8ef2f12ee34c8-392",
+            "context_origin": "prepare_change",
+            "overview": "`server/src/mfa_auth_server/auth/identity_resolver.py` is a source module.",
+            "ranked_pivots": (0..3).map(pivot).collect::<Vec<_>>(),
+            "stable_handles": ["file_id:server/src/mfa_auth_server/auth/identity_resolver.py"],
+        });
+        let mut top_only = value.clone();
+        if let Some(object) = top_only.as_object_mut() {
+            let mut lean = pivot(0);
+            for key in [
+                "relevance_detail_focus",
+                "relevance_detail_handle",
+                "inclusion_reason",
+            ] {
+                lean.as_object_mut().unwrap().remove(key);
+            }
+            object.insert("ranked_pivots".into(), json!([lean]));
+            object.insert(
+                "omitted_items".into(),
+                json!({"ranked_pivots": 2,
+                       "reason": "response budget; expand the context_handle for the rest"}),
+            );
+            object.insert("truncated".into(), json!(true));
+        }
+        let lean_tokens = super::rendered_workflow_text_tokens(&top_only, render, wire);
+        let mut full_top = top_only.clone();
+        full_top["ranked_pivots"] = json!([pivot(0)]);
+        let full_tokens = super::rendered_workflow_text_tokens(&full_top, render, wire);
+        let cap = lean_tokens + 4;
+        assert!(full_tokens > cap, "fixture must need the lean pivot");
+
+        super::fit_rendered_workflow_projection(&mut value, cap, render, wire);
+
+        assert!(
+            super::rendered_workflow_text_tokens(&value, render, wire) <= cap,
+            "{value}"
+        );
+        let pivots = value["ranked_pivots"]
+            .as_array()
+            .unwrap_or_else(|| panic!("top pivot must survive a {cap}-token cap: {value}"));
+        assert_eq!(pivots[0]["symbol"], "Identity Store 0", "{value}");
+        assert!(
+            pivots[0]["identity"].is_object(),
+            "expansion identity kept: {value}"
+        );
+    }
+
+    /// Eagle re-run: in an agent session with 6+ workflow calls, every
+    /// compact-mode `prepare_change` without a budget collapsed to `tiny`
+    /// (260 tokens, one file) because the session profile set `prefer_tiny`.
+    /// The bundle is the point of `prepare_change`: without a requested budget
+    /// it is delivered at the full budget (fitted to the cap), not trimmed to
+    /// a single anchor or to compact. Round 2: compact (850 tokens) left long
+    /// prompts with one code file after the governing docs.
+    #[test]
+    fn session_profile_does_not_collapse_prepare_change_to_tiny() {
+        let metadata = super::WorkflowRunMetadata {
+            delivery_mode: "compact".to_string(),
+            ..test_run_metadata()
+        };
+        let options =
+            super::parse_workflow_response_options(&json!({"render": "json"})).expect("options");
+        let profile = super::SessionPruningProfile {
+            prefer_tiny: true,
+            ..Default::default()
+        };
+        let value = json!({"ranked_pivots": [], "relevant_context": []});
+        let budget =
+            |tool: &str| super::select_workflow_budget(tool, &value, &metadata, &options, profile);
+        assert!(matches!(
+            budget("prepare_change"),
+            super::WorkflowBudget::Full
+        ));
+        // Other tools keep the learned preference.
+        assert!(matches!(
+            budget("get_context_capsule"),
+            super::WorkflowBudget::Tiny
+        ));
+        // An explicit tiny request is still honoured.
+        let tiny =
+            super::parse_workflow_response_options(&json!({"budget": "tiny"})).expect("options");
+        assert!(matches!(
+            super::select_workflow_budget("prepare_change", &value, &metadata, &tiny, profile),
+            super::WorkflowBudget::Tiny
+        ));
+    }
+
+    /// Eagle re-run: a full-budget prepare_change answer spent 768 tokens on
+    /// `risks` (one per file, each with a full identity object) and 493 on a
+    /// generated `overview`, then cut 7 of 10 ranked pivots to fit. Risk notes
+    /// and the overview are commentary on the ranked items; they shrink first.
+    #[test]
+    fn over_cap_answer_shrinks_risks_and_overview_before_ranked_items() {
+        let mut value = oversized_workflow_value();
+        let risk = |i: usize| {
+            json!({
+                "identity": {"kind": "File", "value": {
+                    "content_hash": "unknown",
+                    "repo_relative_path": format!("src/module_{i}.py"),
+                    "workspace_id": "/Users/someone/dev/a-long-workspace-path"
+                }},
+                "message": format!("src/module_{i}.py has 4 dependents and recent churn"),
+                "mitigation": "Review dependents and run the targeted tests before editing.",
+                "severity": "warning"
+            })
+        };
+        if let Some(object) = value.as_object_mut() {
+            object.insert("risks".into(), json!((0..12).map(risk).collect::<Vec<_>>()));
+            object.insert("overview".into(), json!("o".repeat(2000)));
+            for key in ["structured_payload", "workflow_record", "event_episodes"] {
+                object.remove(key);
+            }
+        }
+        let mut lean = value.clone();
+        if let Some(object) = lean.as_object_mut() {
+            object.insert("risks".into(), json!((0..3).map(risk).collect::<Vec<_>>()));
+            object.insert("overview".into(), json!("o".repeat(400)));
+            super::strip_array_object_field(object, "ranked_pivots", "relevance_breakdown");
+            super::strip_array_object_field(object, "risks", "identity");
+        }
+        let cap = super::approx_value_tokens(&lean) + 60;
+        assert!(
+            super::approx_value_tokens(&value) > cap,
+            "fixture must be over the cap"
+        );
+
+        assert!(super::shrink_workflow_value(&mut value, cap), "{value}");
+
+        assert_eq!(
+            value["ranked_pivots"].as_array().map(Vec::len),
+            Some(6),
+            "every ranked pivot fits once risks and overview shrink: {value}"
+        );
+        assert_eq!(value["relevant_context"].as_array().map(Vec::len), Some(6));
+        assert!(value["risks"]
+            .as_array()
+            .is_some_and(|risks| !risks.is_empty()));
+    }
+
+    /// Three-repo dev sets: "strong" (both rankings agree on the top file)
+    /// was right 37 of 47 times, barely better than "weak" (31 of 45). When
+    /// the independent text search also ranked that file in its top 3 it was
+    /// right 19 of 20; otherwise 18 of 27. Strong now needs all three.
+    /// Every answer says what it was computed from: the working tree on a
+    /// branch at a commit, how long ago the index changed, and saved files not
+    /// yet indexed, which an agent should read directly.
+    #[test]
+    fn answers_report_index_freshness() {
+        let fresh = crate::index_health::IndexFreshness {
+            updated_secs_ago: Some(2),
+            pending: 0,
+            pending_files: Vec::new(),
+        };
+        let value =
+            super::index_freshness_value(Some("refs/heads/main"), Some("abc1234def5678"), &fresh);
+        assert_eq!(
+            value,
+            json!({"source": "working tree", "branch": "main", "commit": "abc1234", "updated_s_ago": 2, "pending": 0})
+        );
+        let summary =
+            super::build_tool_result_summary(&json!({"overview": "o", "index": value})).unwrap();
+        assert!(
+            summary.contains("- Index: working tree at main@abc1234 (2 s ago), 0 pending"),
+            "{summary}"
+        );
+
+        let busy = crate::index_health::IndexFreshness {
+            updated_secs_ago: Some(0),
+            pending: 4,
+            pending_files: vec!["src/a.py".into(), "src/b.py".into(), "src/c.py".into()],
+        };
+        let value = super::index_freshness_value(None, Some("abc1234def"), &busy);
+        assert_eq!(
+            value["pending_files"],
+            json!(["src/a.py", "src/b.py", "src/c.py"])
+        );
+        let summary =
+            super::build_tool_result_summary(&json!({"overview": "o", "index": value})).unwrap();
+        assert!(
+            summary.contains("- Index: working tree at detached@abc1234 (0 s ago), 4 pending; read directly: `src/a.py`, `src/b.py`, `src/c.py`, +1 more"),
+            "{summary}"
+        );
+
+        let none = crate::index_health::IndexFreshness {
+            updated_secs_ago: None,
+            pending: 0,
+            pending_files: Vec::new(),
+        };
+        let value = super::index_freshness_value(None, None, &none);
+        assert_eq!(value, json!({"source": "working tree", "pending": 0}));
+    }
+
+    #[test]
+    fn strong_needs_the_text_search_to_agree() {
+        use lattice_core::intelligence::{GrepFallback, GrepFileHit};
+        let found = |files: &[&str]| GrepFallback {
+            command: "rg -i -c -e 'x'".to_string(),
+            words: vec!["x".to_string()],
+            files_searched: 10,
+            files: files
+                .iter()
+                .map(|file| GrepFileHit {
+                    file: file.to_string(),
+                    words: vec!["x".to_string()],
+                    matches: 1,
+                    lines: Vec::new(),
+                })
+                .collect(),
+        };
+        let strong = || json!({"level": "strong", "reason": "a.py is in the top 3 by both symbol names and file text"});
+
+        let mut agreed = strong();
+        super::confirm_with_search(&mut agreed, Some("a.py"), &found(&["b.py", "a.py"]));
+        assert_eq!(agreed["level"], "strong", "{agreed}");
+        assert!(
+            agreed["reason"]
+                .as_str()
+                .unwrap()
+                .contains("text search ranks it 2"),
+            "{agreed}"
+        );
+
+        let mut disputed = strong();
+        super::confirm_with_search(
+            &mut disputed,
+            Some("a.py"),
+            &found(&["b.py", "c.py", "d.py", "a.py"]),
+        );
+        assert_eq!(disputed["level"], "weak", "{disputed}");
+        assert!(
+            disputed["reason"]
+                .as_str()
+                .unwrap()
+                .contains("text search ranks it 4"),
+            "{disputed}"
+        );
+
+        let mut missing = strong();
+        super::confirm_with_search(&mut missing, Some("a.py"), &found(&["b.py"]));
+        assert_eq!(missing["level"], "weak");
+        assert!(
+            missing["reason"]
+                .as_str()
+                .unwrap()
+                .contains("not in the text search results"),
+            "{missing}"
+        );
+
+        // Other levels are left alone.
+        for level in ["exact", "weak", "none"] {
+            let mut value = json!({"level": level, "reason": "r"});
+            super::confirm_with_search(&mut value, Some("a.py"), &found(&["a.py"]));
+            assert_eq!(value, json!({"level": level, "reason": "r"}));
+        }
+    }
+
+    /// Three-repo dev sets with vectors: adding the embedding ranking as a
+    /// third list (files it ranks join the capsule, then three-way rank
+    /// fusion) raised the right file in the answer's top 5 from 104 to 112 of
+    /// 128; on the sealed test sets 63 to 65 of 72.
+    #[test]
+    fn embedding_ranked_files_join_the_answer_and_the_fusion() {
+        let mut builder = lattice_core::graph::builder::GraphBuilder::new();
+        for file in [
+            "src/audit/siem.py",
+            "src/audit/targets.py",
+            "src/auth/login.py",
+        ] {
+            builder.add_file(
+                lattice_core::parser::parse_file(file, "def run():\n    return 1\n").unwrap(),
+            );
+        }
+        let graph = builder.build();
+        let hit = |file: &str| {
+            let node = graph
+                .all_nodes()
+                .into_iter()
+                .find(|node| node.file == file)
+                .unwrap();
+            (
+                node.name.clone(),
+                file.to_string(),
+                node.id.byte_offset,
+                0.8_f32,
+            )
+        };
+        let hits = vec![
+            hit("src/audit/siem.py"),
+            ("Guide".to_string(), "docs/siem.md".to_string(), 0, 0.9),
+            hit("src/audit/siem.py"),
+            hit("src/audit/targets.py"),
+        ];
+        let mut capsule = lattice_core::query::ContextCapsule {
+            query: String::new(),
+            intent: QueryIntent::FixBug,
+            pivots: Vec::new(),
+            context: Vec::new(),
+            memories: Vec::new(),
+            stats: lattice_core::query::CapsuleStats {
+                tokens_used: 0,
+                tokens_saved: 0,
+                nodes_evaluated: 0,
+                nodes_included: 0,
+                engine_version: String::new(),
+                seed_count: 0,
+                seed_symbols: Vec::new(),
+            },
+        };
+        let ranked = super::add_semantic_ranked_code(&mut capsule, &graph, &hits);
+        assert_eq!(
+            ranked,
+            ["src/audit/siem.py", "src/audit/targets.py"],
+            "docs are left out, files once"
+        );
+        let added: Vec<&str> = capsule
+            .context
+            .iter()
+            .map(|node| node.file.as_str())
+            .collect();
+        assert_eq!(added, ["src/audit/siem.py", "src/audit/targets.py"]);
+
+        // A file two rankings support outranks one only the bundle order has.
+        let file = |name: &str| FileRecommendation {
+            file: name.to_string(),
+            score: 1.0,
+            confidence_band: "medium".to_string(),
+            evidence: Vec::new(),
+            reasons: Vec::new(),
+        };
+        let mut bundle = TaskBundle {
+            query: String::new(),
+            intent: QueryIntent::FixBug,
+            overview: String::new(),
+            suggested_expand: None,
+            primary_files: vec![file("src/auth/login.py"), file("src/audit/siem.py")],
+            secondary_files: Vec::new(),
+            symbols: Vec::new(),
+            tests: Vec::new(),
+            test_gaps: Vec::new(),
+            matched_rules: Vec::new(),
+            memories: Vec::new(),
+            memory_highlights: Vec::new(),
+            risks: Vec::new(),
+            rationale: Vec::new(),
+            stats: None,
+        };
+        let semantic: Vec<&str> = ranked.iter().map(String::as_str).collect();
+        super::fuse_bundle_with_rankings(&mut bundle, &[&[], &semantic]);
+        assert_eq!(bundle.primary_files[0].file, "src/audit/siem.py");
+    }
+
+    #[test]
+    fn answer_confidence_levels_follow_the_evidence() {
+        use lattice_core::intelligence::{ExactHit, ExactKind, FileTextHit};
+        let file = |name: &str| FileRecommendation {
+            file: name.to_string(),
+            score: 1.0,
+            confidence_band: "medium".to_string(),
+            evidence: Vec::new(),
+            reasons: Vec::new(),
+        };
+        let bundle = |files: &[&str]| TaskBundle {
+            query: String::new(),
+            intent: QueryIntent::FixBug,
+            overview: String::new(),
+            suggested_expand: None,
+            primary_files: files.iter().map(|f| file(f)).collect(),
+            secondary_files: Vec::new(),
+            symbols: Vec::new(),
+            tests: Vec::new(),
+            test_gaps: Vec::new(),
+            matched_rules: Vec::new(),
+            memories: Vec::new(),
+            memory_highlights: Vec::new(),
+            risks: Vec::new(),
+            rationale: Vec::new(),
+            stats: None,
+        };
+        let text = |files: &[&str]| -> Vec<FileTextHit> {
+            files
+                .iter()
+                .map(|f| FileTextHit {
+                    file: f.to_string(),
+                    score: 1.0,
+                    best_symbol: None,
+                    best_line: 1,
+                    best_kind: String::new(),
+                    matched: vec!["readiness".to_string(), "store".to_string()],
+                })
+                .collect()
+        };
+        let names = |files: &[&str]| files.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+
+        let exact = [ExactHit {
+            file: "a.py".to_string(),
+            line: 3,
+            symbol: Some("f".to_string()),
+            symbol_kind: "fn".to_string(),
+            kind: ExactKind::Name,
+            matched: "f".to_string(),
+        }];
+        let level = |value: Value| value["level"].as_str().unwrap_or("").to_string();
+        assert_eq!(
+            level(super::answer_confidence(
+                &bundle(&["a.py"]),
+                &[],
+                &[],
+                &exact,
+                "f"
+            )),
+            "exact"
+        );
+
+        // Both rankings put the top file in their top 3.
+        let agreed = super::answer_confidence(
+            &bundle(&["a.py", "b.py"]),
+            &names(&["b.py", "a.py"]),
+            &text(&["a.py", "c.py"]),
+            &[],
+            "make readiness report the store",
+        );
+        assert_eq!(level(agreed.clone()), "strong", "{agreed}");
+        assert!(agreed.get("fallback").is_none());
+
+        // Only one ranking supports the top file.
+        let disputed = super::answer_confidence(
+            &bundle(&["a.py"]),
+            &names(&["x.py", "y.py", "z.py", "a.py"]),
+            &text(&["a.py"]),
+            &[],
+            "make readiness report the store",
+        );
+        assert_eq!(level(disputed.clone()), "weak", "{disputed}");
+        assert_eq!(disputed["fallback"], "rg -n -i -e 'readiness' -e 'store'");
+
+        let nothing =
+            super::answer_confidence(&bundle(&[]), &[], &[], &[], "rotate the keys monthly");
+        assert_eq!(level(nothing.clone()), "none");
+        assert!(nothing["fallback"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("rg -n -i"));
+    }
+
+    /// Eagle: 6 of 29 "strong" answers missed the file (cases 4, h12, h13,
+    /// h20, h24 and 6-long) and ran no search; the search would have put it
+    /// in the top 5 for four of them. Only an exact answer skips the search.
+    #[test]
+    fn every_answer_short_of_exact_runs_the_search() {
+        for (level, runs) in [
+            ("exact", false),
+            ("strong", true),
+            ("weak", true),
+            ("none", true),
+        ] {
+            assert_eq!(
+                super::search_fallback_needed(&json!({"level": level})),
+                runs,
+                "{level}"
+            );
+        }
+    }
+
+    /// agents-py and sox dev sets: examples (`examples/tools/computer_use.py`),
+    /// integration tests and test support files filled the code slots ahead
+    /// of the library file the request changes. They stay in the answer,
+    /// after the code they support, in the order the ranking gave them.
+    #[test]
+    fn change_targets_lead_test_and_example_code() {
+        let file = |name: &str| FileRecommendation {
+            file: name.to_string(),
+            score: 1.0,
+            confidence_band: "medium".to_string(),
+            evidence: Vec::new(),
+            reasons: Vec::new(),
+        };
+        let symbol = |file: &str| lattice_core::intelligence::SymbolRecommendation {
+            symbol: "f".to_string(),
+            symbol_handle: None,
+            kind: "fn".to_string(),
+            file: file.to_string(),
+            line: 1,
+            role: "pivot".to_string(),
+            score: 1.0,
+            confidence_band: "medium".to_string(),
+            evidence: Vec::new(),
+        };
+        let mut bundle = TaskBundle {
+            query: String::new(),
+            intent: QueryIntent::FixBug,
+            overview: String::new(),
+            suggested_expand: None,
+            primary_files: vec![
+                file("examples/tools/computer_use.py"),
+                file("integration_tests/openai/test_sessions.py"),
+                file("src/agents/run.py"),
+            ],
+            secondary_files: vec![file("tests/utils/hitl.py"), file("src/agents/retry.py")],
+            symbols: vec![
+                symbol("examples/tools/computer_use.py"),
+                symbol("src/agents/run.py"),
+            ],
+            tests: Vec::new(),
+            test_gaps: Vec::new(),
+            matched_rules: Vec::new(),
+            memories: Vec::new(),
+            memory_highlights: Vec::new(),
+            risks: Vec::new(),
+            rationale: Vec::new(),
+            stats: None,
+        };
+        super::put_change_targets_first(&mut bundle);
+        let primary: Vec<&str> = bundle
+            .primary_files
+            .iter()
+            .map(|f| f.file.as_str())
+            .collect();
+        let secondary: Vec<&str> = bundle
+            .secondary_files
+            .iter()
+            .map(|f| f.file.as_str())
+            .collect();
+        assert_eq!(
+            primary,
+            [
+                "src/agents/run.py",
+                "src/agents/retry.py",
+                "examples/tools/computer_use.py"
+            ]
+        );
+        assert_eq!(
+            secondary,
+            [
+                "integration_tests/openai/test_sessions.py",
+                "tests/utils/hitl.py"
+            ]
+        );
+        assert_eq!(bundle.symbols[0].file, "src/agents/run.py");
+    }
+
+    /// Eagle case 5 ("allow unknown users through when the identity store is
+    /// down"): the compact answer's only high-confidence files were Markdown,
+    /// so it stayed compact and, once Markdown left the code lists, delivered
+    /// one test file. Full mode had the implementing file second.
+    #[test]
+    fn a_compact_answer_with_few_code_files_widens() {
+        let file = |name: &str| FileRecommendation {
+            file: name.to_string(),
+            score: 1.0,
+            confidence_band: "high".to_string(),
+            evidence: Vec::new(),
+            reasons: Vec::new(),
+        };
+        let symbol = |name: &str, file: &str| lattice_core::intelligence::SymbolRecommendation {
+            symbol: name.to_string(),
+            symbol_handle: None,
+            kind: "fn".to_string(),
+            file: file.to_string(),
+            line: 1,
+            role: "pivot".to_string(),
+            score: 1.0,
+            confidence_band: "high".to_string(),
+            evidence: Vec::new(),
+        };
+        let bundle = |files: &[&str]| TaskBundle {
+            query: String::new(),
+            intent: QueryIntent::FixBug,
+            overview: String::new(),
+            suggested_expand: None,
+            primary_files: files.iter().map(|f| file(f)).collect(),
+            secondary_files: Vec::new(),
+            symbols: files.iter().map(|f| symbol("f", f)).collect(),
+            tests: vec![lattice_core::intelligence::TestRecommendation {
+                file: "tests/test_a.py".to_string(),
+                confidence: 1.0,
+                confidence_band: "high".to_string(),
+                evidence: Vec::new(),
+                reasons: Vec::new(),
+            }],
+            test_gaps: Vec::new(),
+            matched_rules: Vec::new(),
+            memories: Vec::new(),
+            memory_highlights: Vec::new(),
+            risks: Vec::new(),
+            rationale: Vec::new(),
+            stats: None,
+        };
+        let few = bundle(&["a.py", "b.py"]);
+        assert!(super::task_bundle_widen_reason(&few).is_some());
+        let enough = bundle(&["a.py", "b.py", "c.py", "d.py", "e.py"]);
+        assert_eq!(super::task_bundle_widen_reason(&enough), None);
+    }
+
+    /// A weak answer to a long agent prompt (Eagle h7) rendered 2,175 bytes,
+    /// over the 2,000-byte default Markdown contract, once search results
+    /// were added; and the overview's reason was the internal label "capsule".
+    #[test]
+    fn markdown_with_search_results_stays_within_the_default_contract() {
+        let long_path = |i: usize| {
+            format!("server/src/mfa_auth_server/subsystem_{i}/module_with_a_long_name.py")
+        };
+        let value = json!({
+            "overview": "Start at `x.py:1` `f`.",
+            "confidence": {"level": "weak", "reason": "the symbol-name and file-text rankings disagree on the top file (a very long explanation of which ranking supported which file)", "fallback": "rg -i -c -e 'a'"},
+            "docs": (0..3).map(|i| json!({"file": format!("docs/functional/document-{i}.md"), "symbol": "1.2 A fairly long governing section heading that names the rule"})).collect::<Vec<_>>(),
+            "search_fallback": {
+                "ran": format!("rg -i -c {}", (0..20).map(|i| format!("-e 'word{i}'")).collect::<Vec<_>>().join(" ")),
+                "files_searched": 158,
+                "results": (0..5).map(|i| json!({
+                    "file": long_path(i),
+                    "words": ["handling", "blocking", "denial", "working", "today"],
+                    "lines": [{"line": 71, "text": "consumed_today_minutes: int = 0  # a long line of code with a comment that keeps going on"}],
+                })).collect::<Vec<_>>(),
+            },
+            "ranked_pivots": (0..6).map(|i| json!({"file": long_path(i + 10), "line": 82, "symbol": "IdentityResolver.resolve_identity_for_logon"})).collect::<Vec<_>>(),
+            "relevant_context": (0..8).map(|i| json!({"file": long_path(i + 20)})).collect::<Vec<_>>(),
+            "verification_commands": ["Run targeted test file server/tests/test_identity_resolver_long_name.py", "Run targeted test file server/tests/test_auth_session.py"],
+            "context_handle": "ctx-18e9311a29a7e4e8-835",
+            "omitted_items": {"ranked_pivots": 3, "relevant_context": 5},
+        });
+        let wrapped = super::wrap_workflow_tool_result(value, super::WorkflowRenderMode::Markdown);
+        let text = wrapped["content"][0]["text"].as_str().expect("text");
+        assert!(text.contains("### Search results"), "{text}");
+        assert!(text.contains("### Working set"), "{text}");
+        assert!(text.len() <= 2_000, "{} bytes:\n{text}", text.len());
+    }
+
+    /// The largest real default answer reached 1,983 bytes once the Index
+    /// line was added; the 2,000-byte contract was only checked by tests.
+    /// Rendering now enforces it: lines are dropped from the end of the
+    /// working set, then the search results, and a note says where the rest is.
+    #[test]
+    fn the_default_markdown_never_exceeds_two_thousand_bytes() {
+        let long_path = |i: usize| {
+            format!("server/src/mfa_auth_server/subsystem_{i}/module_with_a_much_longer_descriptive_name.py")
+        };
+        let value = json!({
+            "overview": "o".repeat(400),
+            "confidence": {"level": "weak", "reason": "r".repeat(300), "fallback": "rg -i -c -e 'a'"},
+            "index": {"source": "working tree", "branch": "feature/a-very-long-branch-name-for-testing", "commit": "abc1234", "updated_s_ago": 3, "pending": 9, "pending_files": [long_path(90), long_path(91), long_path(92)]},
+            "docs": (0..3).map(|i| json!({"file": format!("docs/functional/document-{i}.md"), "symbol": "1.2 A fairly long governing section heading that names the rule and keeps going"})).collect::<Vec<_>>(),
+            "search_fallback": {
+                "ran": format!("rg -i -c {}", (0..30).map(|i| format!("-e 'word{i}'")).collect::<Vec<_>>().join(" ")),
+                "files_searched": 158,
+                "results": (0..5).map(|i| json!({
+                    "file": long_path(i),
+                    "words": ["handling", "blocking", "denial", "working", "today"],
+                    "lines": [{"line": 71, "text": "x".repeat(200)}],
+                })).collect::<Vec<_>>(),
+            },
+            "ranked_pivots": (0..6).map(|i| json!({"file": long_path(i + 10), "line": 82, "symbol": "IdentityResolver.resolve_identity_for_logon_with_a_long_name"})).collect::<Vec<_>>(),
+            "relevant_context": (0..8).map(|i| json!({"file": long_path(i + 20)})).collect::<Vec<_>>(),
+            "verification_commands": ["Run targeted test file server/tests/test_identity_resolver_long_name.py", "Run targeted test file server/tests/test_auth_session.py"],
+        });
+        let wrapped = super::wrap_workflow_tool_result(value, super::WorkflowRenderMode::Markdown);
+        let text = wrapped["content"][0]["text"].as_str().expect("text");
+        assert!(text.len() <= 2_000, "{} bytes:\n{text}", text.len());
+        assert!(
+            text.contains("### Summary") && text.contains("- Index:"),
+            "{text}"
+        );
+        assert!(
+            text.contains("render: \"json\""),
+            "says where the rest is: {text}"
+        );
+    }
+
+    #[test]
+    fn the_overview_reason_is_never_an_internal_label() {
+        let mut bundle = TaskBundle {
+            query: String::new(),
+            intent: QueryIntent::FixBug,
+            overview: String::new(),
+            suggested_expand: None,
+            primary_files: Vec::new(),
+            secondary_files: Vec::new(),
+            symbols: vec![SymbolRecommendation {
+                symbol: "IdentityResolver".to_string(),
+                symbol_handle: None,
+                kind: "class".to_string(),
+                file: "server/auth/identity_resolver.py".to_string(),
+                line: 82,
+                role: "pivot".to_string(),
+                score: 1.0,
+                confidence_band: "medium".to_string(),
+                evidence: vec![
+                    "capsule".to_string(),
+                    "file text matches block, user".to_string(),
+                ],
+            }],
+            tests: Vec::new(),
+            test_gaps: Vec::new(),
+            matched_rules: Vec::new(),
+            memories: Vec::new(),
+            memory_highlights: Vec::new(),
+            risks: Vec::new(),
+            rationale: Vec::new(),
+            stats: None,
+        };
+        let graph = lattice_core::graph::CodeGraph::new();
+        super::describe_final_answer(&mut bundle, &graph, &[]);
+        assert!(
+            !bundle.overview.contains("(capsule)"),
+            "{}",
+            bundle.overview
+        );
+        assert!(
+            bundle.overview.contains("file text matches block, user"),
+            "{}",
+            bundle.overview
+        );
     }
 
     #[test]
@@ -16175,16 +18622,19 @@ mod tests {
         std::fs::remove_dir_all(workspace_root).expect("remove temp workspace");
     }
 
-    #[tokio::test]
-    async fn query_workers_reject_excess_work_without_queueing() {
-        let (handler, _, workspace_root) = build_memory_test_handler("query-capacity");
-        let handler = Arc::new(handler);
+    /// Occupy every query worker; returns the release senders and workers.
+    async fn occupy_query_workers(
+        handler: &Arc<McpHandler>,
+    ) -> (
+        Vec<oneshot::Sender<()>>,
+        Vec<tokio::task::JoinHandle<Result<(), QueryJobError>>>,
+    ) {
         let mut releases = Vec::new();
         let mut workers = Vec::new();
         for _ in 0..super::MAX_CONCURRENT_QUERY_JOBS {
             let (started_tx, started_rx) = oneshot::channel();
             let (release_tx, release_rx) = oneshot::channel();
-            let worker_handler = Arc::clone(&handler);
+            let worker_handler = Arc::clone(handler);
             workers.push(tokio::spawn(async move {
                 worker_handler
                     .run_query_job(move || {
@@ -16196,8 +18646,54 @@ mod tests {
             started_rx.await.expect("query worker started");
             releases.push(release_tx);
         }
+        (releases, workers)
+    }
 
+    /// Eagle evaluation: with 6 agents calling prepare_change at once, 12 of
+    /// 18 calls were refused in about 40 ms with "query workers are busy;
+    /// retry shortly", although each answer takes under a second. Excess work
+    /// now waits, bounded, for the next free worker.
+    #[tokio::test]
+    async fn excess_query_work_waits_for_a_free_worker() {
+        let (handler, _, workspace_root) = build_memory_test_handler("query-queue");
+        let handler = Arc::new(handler);
+        let (mut releases, workers) = occupy_query_workers(&handler).await;
+
+        let waiting = {
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move { handler.run_query_job(|| 7).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !waiting.is_finished(),
+            "the extra job waits rather than failing"
+        );
+        releases
+            .pop()
+            .expect("one release")
+            .send(())
+            .expect("free one worker");
+        assert_eq!(waiting.await.expect("join"), Ok(7));
+
+        for release in releases {
+            release.send(()).expect("release query worker");
+        }
+        for worker in workers {
+            worker.await.expect("worker join").expect("query job");
+        }
+        std::fs::remove_dir_all(workspace_root).expect("remove temp workspace");
+    }
+
+    #[tokio::test]
+    async fn excess_query_work_is_refused_after_the_admission_wait() {
+        let (handler, _, workspace_root) = build_memory_test_handler("query-queue-bounded");
+        let handler = Arc::new(handler.with_query_admission_wait(Duration::from_millis(150)));
+        let (releases, workers) = occupy_query_workers(&handler).await;
+
+        let started = std::time::Instant::now();
         assert_eq!(handler.run_query_job(|| ()).await, Err(QueryJobError::Busy));
+        assert!(started.elapsed() >= Duration::from_millis(150));
+
         for release in releases {
             release.send(()).expect("release query worker");
         }
@@ -17128,13 +19624,19 @@ export function sendGreeting(): string {
                 .and_then(Value::as_str)
                 .is_some_and(|action| !action.is_empty() && action.len() <= 96));
         }
-        assert_eq!(
-            payload
-                .get("budget")
-                .or_else(|| payload.get("bg"))
-                .and_then(|value| value.as_str()),
-            Some("tiny")
+        // A compact request stays bounded. It used to be forced to `tiny`
+        // whenever duplicated projections were shed (Eagle evaluation D1);
+        // now it keeps `compact` when the de-duplicated answer fits. Either
+        // way the reported budget must match the delivery mode.
+        let budget = payload
+            .get("budget")
+            .or_else(|| payload.get("bg"))
+            .and_then(|value| value.as_str());
+        assert!(
+            matches!(budget, Some("compact" | "tiny")),
+            "expected a bounded budget, got {budget:?}"
         );
+        assert_eq!(budget, delivery_mode, "budget and delivery mode must agree");
         assert!(payload
             .get("budget_max_tokens")
             .or_else(|| payload.get("bmt"))
@@ -19246,11 +21748,246 @@ fn wrap_workflow_tool_result(value: Value, render: WorkflowRenderMode) -> Value 
                     )
                 })
                 .unwrap_or_default();
+            let working_set = markdown_working_set_section(&value)
+                .map(|section| format!("\n\n{section}"))
+                .unwrap_or_default();
+            let search_results = markdown_search_fallback_section(&value)
+                .map(|section| format!("\n\n{section}"))
+                .unwrap_or_default();
+            let core = fit_markdown_core(
+                &format!("{partial_warning}{freshness_banner}### Summary\n{summary}"),
+                &search_results,
+                &working_set,
+                MARKDOWN_DEFAULT_BYTES,
+            );
             wrap_text_result(format!(
-                "{partial_warning}{freshness_banner}### Summary\n{summary}{memory_section}{delivery_receipts}{delivery_degradation}"
+                "{core}{memory_section}{delivery_receipts}{delivery_degradation}"
             ))
         }
     }
+}
+
+/// The default Markdown answer's size contract, memory receipts aside.
+const MARKDOWN_DEFAULT_BYTES: usize = 2_000;
+const MARKDOWN_TRIMMED_NOTE: &str =
+    "\n- (Trimmed to the default size; `render: \"json\"` returns the full answer.)";
+
+/// Join the summary, search results and working set within `budget` bytes.
+/// Lines go from the end of the working set first, then the search results,
+/// then the summary (its Confidence and Index lines last), and a note says
+/// where the full answer is. Headings with no lines left go too.
+fn fit_markdown_core(summary: &str, search: &str, working: &str, budget: usize) -> String {
+    let joined = format!("{summary}{search}{working}");
+    if joined.len() <= budget {
+        return joined;
+    }
+    let lines = |text: &str| text.split('\n').map(str::to_string).collect::<Vec<_>>();
+    let mut sections = [lines(summary), lines(search), lines(working)];
+    let render = |sections: &[Vec<String>; 3]| {
+        let mut out = sections[0].join("\n");
+        for section in &sections[1..] {
+            let has_items = section
+                .iter()
+                .any(|line| !line.is_empty() && !line.starts_with("###"));
+            if has_items {
+                out.push_str(&section.join("\n"));
+            }
+        }
+        out.push_str(MARKDOWN_TRIMMED_NOTE);
+        out
+    };
+    let essential = |line: &str| {
+        line.starts_with("### ")
+            || line.starts_with("- Confidence:")
+            || line.starts_with("- Index:")
+    };
+    for index in [2, 1, 0] {
+        while render(&sections).len() > budget {
+            let Some(at) = sections[index].iter().rposition(|line| {
+                !line.is_empty() && !(index == 0 && essential(line)) && !line.starts_with("###")
+            }) else {
+                break;
+            };
+            sections[index].remove(at);
+        }
+    }
+    let mut out = render(&sections);
+    if out.len() > budget {
+        let mut cut = budget.saturating_sub(MARKDOWN_TRIMMED_NOTE.len());
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+        out.push_str(MARKDOWN_TRIMMED_NOTE);
+    }
+    out
+}
+
+/// Overview length in the default Markdown render; the working set below it
+/// carries the specifics.
+const MARKDOWN_OVERVIEW_CHARS: usize = 240;
+/// Ranked code locations and files listed in the default Markdown render.
+const MARKDOWN_WORKING_SET_PIVOTS: usize = 6;
+const MARKDOWN_WORKING_SET_FILES: usize = 8;
+const MARKDOWN_VERIFICATION_COMMANDS: usize = 2;
+
+/// Files listed in the Markdown "Search results" section.
+const MARKDOWN_SEARCH_FILES: usize = 3;
+const MARKDOWN_SEARCH_WORDS: usize = 3;
+/// With search results shown, the working set lists fewer items, so the
+/// default render stays within its 2,000-byte contract.
+const MARKDOWN_WORKING_SET_PIVOTS_WITH_SEARCH: usize = 4;
+const MARKDOWN_WORKING_SET_FILES_WITH_SEARCH: usize = 6;
+
+/// The search Lattice ran for an unsure answer: the command, how much it
+/// searched, and one matching line per file.
+fn markdown_search_fallback_section(value: &Value) -> Option<String> {
+    let object = value.as_object()?;
+    let fallback = object_get(object, &["search_fallback"])?.as_object()?;
+    let ran = fallback.get("ran").and_then(Value::as_str)?;
+    let searched = fallback
+        .get("files_searched")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let results: Vec<&serde_json::Map<String, Value>> = fallback
+        .get("results")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .take(MARKDOWN_SEARCH_FILES)
+        .collect();
+    let mut lines = vec![format!(
+        "Ran `{}` over {searched} indexed files because the answer is not sure.",
+        truncate_text_value(ran, 80)
+    )];
+    if results.is_empty() {
+        lines.push("- No file contains any of the searched words.".to_string());
+    }
+    for result in results {
+        let file = result.get("file").and_then(Value::as_str).unwrap_or("");
+        let words = result
+            .get("words")
+            .and_then(Value::as_array)
+            .map(|words| {
+                words
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .take(MARKDOWN_SEARCH_WORDS)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let first_line = result
+            .get("lines")
+            .and_then(Value::as_array)
+            .and_then(|lines| lines.first())
+            .and_then(Value::as_object);
+        match first_line {
+            Some(line) => lines.push(format!(
+                "- `{file}:{}` ({words}) {}",
+                line.get("line").and_then(Value::as_u64).unwrap_or(0),
+                truncate_text_value(line.get("text").and_then(Value::as_str).unwrap_or(""), 50)
+            )),
+            None => lines.push(format!("- `{file}` ({words})")),
+        }
+    }
+    Some(format!("### Search results\n{}", lines.join("\n")))
+}
+
+/// The working set in the default Markdown render: the ranked code locations
+/// (`file:line` and symbol), further relevant files, how to verify, and the
+/// handle for expanding the rest. Without it an agent using the default render
+/// saw only the overview and had to call again with `render: json`.
+fn markdown_working_set_section(value: &Value) -> Option<String> {
+    let object = value.as_object()?;
+    let with_search = object_get(object, &["search_fallback"]).is_some();
+    let (max_pivots, max_files) = if with_search {
+        (
+            MARKDOWN_WORKING_SET_PIVOTS_WITH_SEARCH,
+            MARKDOWN_WORKING_SET_FILES_WITH_SEARCH,
+        )
+    } else {
+        (MARKDOWN_WORKING_SET_PIVOTS, MARKDOWN_WORKING_SET_FILES)
+    };
+    let text = |item: &serde_json::Map<String, Value>, keys: &[&str]| {
+        object_get(item, keys)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let mut lines = Vec::new();
+    let mut files_listed: Vec<String> = Vec::new();
+    for pivot in object_get(object, &["ranked_pivots"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .take(max_pivots)
+    {
+        let Some(file) = text(pivot, &["file", "f"]) else {
+            continue;
+        };
+        let location = match object_get(pivot, &["line", "ln"]).and_then(Value::as_u64) {
+            Some(line) => format!("{file}:{line}"),
+            None => file.clone(),
+        };
+        let line = match text(pivot, &["symbol", "s", "label"]) {
+            Some(symbol) => format!("- `{location}` `{}`", truncate_text_value(&symbol, 60)),
+            None => format!("- `{location}`"),
+        };
+        lines.push(line);
+        if !files_listed.contains(&file) {
+            files_listed.push(file);
+        }
+    }
+    for item in object_get(object, &["relevant_context"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+    {
+        if files_listed.len() >= max_files {
+            break;
+        }
+        let Some(file) = text(item, &["file", "f"]) else {
+            continue;
+        };
+        if files_listed.contains(&file) {
+            continue;
+        }
+        lines.push(format!("- `{file}`"));
+        files_listed.push(file);
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    for command in object_get(object, &["verification_commands"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .take(if with_search {
+            1
+        } else {
+            MARKDOWN_VERIFICATION_COMMANDS
+        })
+    {
+        lines.push(format!("- Verify: {}", truncate_text_value(command, 100)));
+    }
+    if let Some(handle) = object_get(object, &["context_handle", "h"]).and_then(Value::as_str) {
+        let omitted: u64 = object_get(object, &["omitted_items"])
+            .and_then(Value::as_object)
+            .map(|items| items.values().filter_map(Value::as_u64).sum())
+            .unwrap_or(0);
+        lines.push(if omitted > 0 {
+            format!("- Expand: `{handle}` ({omitted} more items)")
+        } else {
+            format!("- Expand: `{handle}`")
+        });
+    }
+    Some(format!("### Working set\n{}", lines.join("\n")))
 }
 
 fn wrap_text_result(text: String) -> Value {
@@ -19750,15 +22487,60 @@ fn build_tool_result_summary(value: &Value) -> Option<String> {
     }
 
     if let Some(overview) = overview {
-        lines.push(format!("- Overview: {}", overview));
+        lines.push(format!(
+            "- Overview: {}",
+            truncate_text_value(overview, MARKDOWN_OVERVIEW_CHARS)
+        ));
     }
 
+    // How far to trust the answer, and what to grep for when it is not sure.
+    if let Some(confidence) = object_get(object, &["confidence", "cf"]).and_then(Value::as_object) {
+        if let Some(level) = object_get(confidence, &["level", "lv"]).and_then(Value::as_str) {
+            let reason = object_get(confidence, &["reason", "r"])
+                .and_then(Value::as_str)
+                .map(|reason| format!(" — {}", truncate_text_value(reason, 140)))
+                .unwrap_or_default();
+            lines.push(format!("- Confidence: {level}{reason}"));
+        }
+        let search_ran = object_get(object, &["search_fallback"]).is_some();
+        if let Some(fallback) = confidence.get("fallback").and_then(Value::as_str) {
+            if !search_ran {
+                lines.push(format!(
+                    "- If unsure: `{}`",
+                    truncate_text_value(fallback, 120)
+                ));
+            }
+        }
+    }
+
+    if let Some(line) = object_get(object, &["index"]).and_then(markdown_index_line) {
+        lines.push(line);
+    }
     if let Some(file) = first_result_file(object) {
         lines.push(format!("- Top file: `{}`", file));
     }
 
     if let Some(symbol) = first_result_symbol(object) {
         lines.push(format!("- Top symbol: `{}`", symbol));
+    }
+
+    // Governing doc sections returned beside the code (`prepare_change`).
+    for doc in object_get(object, &["docs"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .take(3)
+    {
+        let file = object_get(doc, &["file", "f"]).and_then(Value::as_str);
+        let section = object_get(doc, &["symbol", "s", "label"]).and_then(Value::as_str);
+        if let (Some(file), Some(section)) = (file, section) {
+            lines.push(format!(
+                "- Governing doc: `{}` § {}",
+                file,
+                truncate_text_value(section, 80)
+            ));
+        }
     }
 
     if let Some(git_summary) = git_intelligence_summary(object) {

@@ -8171,6 +8171,42 @@ pub(crate) fn is_test_file(file: &str) -> bool {
         || file.ends_with("_test.py")
 }
 
+/// Directories holding code that exercises or demonstrates a project rather
+/// than being it.
+const SUPPORTING_CODE_DIRS: &[&str] = &[
+    "examples",
+    "example",
+    "samples",
+    "sample",
+    "demo",
+    "demos",
+    "e2e",
+    "fixtures",
+    "benchmarks",
+    "benches",
+];
+
+/// True for test, example and benchmark code: files that support a change
+/// but are rarely what a change request edits first. A directory named
+/// `tests` or ending in `_tests`/`-tests` (`integration_tests`), a test
+/// filename (`test_*.py`, `*.spec.ts`), or a directory in
+/// `SUPPORTING_CODE_DIRS`.
+pub fn is_supporting_code(file: &str) -> bool {
+    if is_test_file(file) || crate::query::engine::is_test_file(file) {
+        return true;
+    }
+    let lower = file.to_ascii_lowercase().replace('\\', "/");
+    let segments: Vec<&str> = lower.split('/').collect();
+    segments[..segments.len().saturating_sub(1)]
+        .iter()
+        .any(|dir| {
+            SUPPORTING_CODE_DIRS.contains(dir)
+                || *dir == "tests"
+                || dir.ends_with("_tests")
+                || dir.ends_with("-tests")
+        })
+}
+
 pub(crate) fn is_test_support_file(file: &str) -> bool {
     let basename = file.rsplit('/').next().unwrap_or(file);
     basename == "conftest.py"

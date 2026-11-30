@@ -49,11 +49,15 @@ impl RepoStateTracker {
         let current = self.read_current_snapshot(workspace_root);
         match current {
             Some(snapshot) => {
-                if self.observed.as_ref() != Some(&snapshot) {
+                // The index reflects the working tree. A commit, amend or
+                // detached-HEAD move changes the commit but not the checked-out
+                // branch; the files it touched were indexed as they were saved.
+                // Only a different branch (or worktree) is a switch.
+                if !same_checkout(self.observed.as_ref(), &snapshot) {
                     self.current_epoch = self.current_epoch.saturating_add(1).max(1);
-                    self.observed = Some(snapshot.clone());
                 }
-                self.branch_switching = self.indexed.as_ref() != Some(&snapshot);
+                self.observed = Some(snapshot.clone());
+                self.branch_switching = !same_checkout(self.indexed.as_ref(), &snapshot);
             }
             None => {
                 self.branch_switching = false;
@@ -125,6 +129,14 @@ impl RepoStateTracker {
         self.last_validated_snapshot = Some(snapshot.clone());
         snapshot
     }
+}
+
+/// The same Git directory with the same checked-out branch, or detached in
+/// both; the commit the branch or detached HEAD points at is not compared.
+fn same_checkout(previous: Option<&RepoStateSnapshot>, current: &RepoStateSnapshot) -> bool {
+    previous.is_some_and(|previous| {
+        previous.git_dir == current.git_dir && previous.head_ref == current.head_ref
+    })
 }
 
 pub(crate) fn resolve_repo_state(workspace_root: &Path) -> Option<RepoStateSnapshot> {
@@ -227,6 +239,37 @@ mod tests {
         assert_eq!(tracker.validate(&repo), ValidationOutcome::BranchSwitch);
         assert!(tracker.branch_switching());
         assert_eq!(tracker.current_epoch(), 2);
+    }
+
+    /// An agent committing on its branch moves the ref, not the working tree
+    /// the index reflects. Treating that as a branch switch answered every
+    /// tool call with "indexing" and started a full refresh on each commit.
+    #[test]
+    fn a_commit_on_the_same_branch_is_not_a_branch_switch() {
+        let repo = temp_repo("commit");
+        std::fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").expect("head");
+        let main = repo.join(".git").join("refs").join("heads").join("main");
+        std::fs::write(&main, "aaa\n").expect("main ref");
+        let mut tracker = RepoStateTracker::new(&repo);
+        let epoch = tracker.current_epoch();
+        for oid in ["bbb", "ccc", "ddd"] {
+            std::fs::write(&main, format!("{oid}\n")).expect("commit");
+            tracker.last_validated_at = None;
+            assert_eq!(tracker.validate(&repo), ValidationOutcome::Fresh, "{oid}");
+        }
+        assert_eq!(tracker.current_epoch(), epoch);
+        assert!(!tracker.branch_switching());
+
+        // Detached HEAD moving (a rebase step) is not a switch either.
+        std::fs::write(repo.join(".git").join("HEAD"), "eee\n").expect("detach");
+        tracker.last_validated_at = None;
+        assert_eq!(tracker.validate(&repo), ValidationOutcome::BranchSwitch);
+        let detached = tracker.current_epoch();
+        tracker.mark_published_epoch(detached);
+        std::fs::write(repo.join(".git").join("HEAD"), "fff\n").expect("move detached");
+        tracker.last_validated_at = None;
+        assert_eq!(tracker.validate(&repo), ValidationOutcome::Fresh);
+        assert_eq!(tracker.current_epoch(), detached);
     }
 
     #[test]

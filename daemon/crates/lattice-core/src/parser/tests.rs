@@ -197,6 +197,56 @@ export const MAX_RETRIES = 3;
     assert!(const_sym.is_exported);
 }
 
+/// SSOT docs written from the repo templates reference code as
+/// `core/engine.py:function_name()`, `evaluate_policy()`, or
+/// `IdentityResolver.resolve()`. Those inline references must survive
+/// extraction, normalized to the identifier the graph resolver matches on
+/// (it keys on the last `.`-separated segment), so a doc section can link to
+/// the code it governs. Type-ish forms like `String(50)` stay usable as the
+/// bare name. Prose in backticks must still be rejected.
+#[test]
+fn markdown_code_references_with_call_syntax_are_extracted_and_normalized() {
+    let source = r#"
+# Policy Engine
+
+## 3. Evaluation
+
+Pure function `evaluate_policy()`; resolution happens in
+`auth/identity_resolver.py:IdentityResolver.resolve()` and projection in
+`policy_to_resolved(policy)`. Columns use `String(50)`. Plain refs like
+`security/deps.py` and `require_client_certificate` keep working.
+Not code: `run the tests now`, `a (b) c`, `()`.
+"#;
+
+    let result = parse_file("docs/functional/policy-engine.md", source).expect("parse");
+    let refs: Vec<String> = result
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Section)
+        .flat_map(|s| s.references.clone())
+        .collect();
+
+    for expected in [
+        "evaluate_policy",
+        "IdentityResolver.resolve",
+        "policy_to_resolved",
+        "String",
+        "security/deps.py",
+        "require_client_certificate",
+    ] {
+        assert!(
+            refs.contains(&expected.to_string()),
+            "expected reference `{expected}` in {refs:?}"
+        );
+    }
+    for rejected in ["run the tests now", "a (b) c", "()", ""] {
+        assert!(
+            !refs.contains(&rejected.to_string()),
+            "prose `{rejected}` must not become a reference: {refs:?}"
+        );
+    }
+}
+
 #[test]
 fn test_parse_markdown_document_and_sections() {
     let source = r#"
@@ -831,4 +881,63 @@ fn deeply_nested_input_does_not_overflow_the_stack() {
             .join()
             .expect("parsing deeply-nested input must not crash the worker thread");
     }
+}
+
+/// Eagle evaluation: `export function AppShell()` in `operator-ui/src/App.tsx`
+/// was missing from the index, so neither search nor prepare_change could
+/// find it while grep did. `.tsx` files were parsed with the plain TypeScript
+/// grammar, which cannot read JSX; declarations around JSX were lost.
+#[test]
+fn tsx_files_are_parsed_with_the_jsx_grammar() {
+    let source = r#"
+import { useState } from "react";
+
+function Header({ title }: { title: string }) {
+  return (
+    <div className="flex h-full">
+      <img
+        src="/brand/logo.png"
+        onError={(e) => {
+          (e.currentTarget as HTMLImageElement).src = '/brand/mark.svg';
+        }}
+      />
+      <h1 className="text-xl">{title}</h1>
+    </div>
+  );
+}
+
+export function AppShell() {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="flex h-full">
+      <Header title="Console" />
+      {open && <span>open</span>}
+    </div>
+  );
+}
+
+export const operator = { name: "admin" };
+
+export function Footer() {
+  return <footer>done</footer>;
+}
+"#;
+    let parsed = parse_file("operator-ui/src/App.tsx", source).expect("tsx parses");
+    let names: Vec<&str> = parsed
+        .symbols
+        .iter()
+        .map(|symbol| symbol.name.as_str())
+        .collect();
+    for expected in ["Header", "AppShell", "operator", "Footer"] {
+        assert!(
+            names.contains(&expected),
+            "{expected} missing from {names:?}"
+        );
+    }
+    let shell = parsed
+        .symbols
+        .iter()
+        .find(|symbol| symbol.name == "AppShell")
+        .expect("AppShell");
+    assert_eq!(shell.line, 18, "definition line");
 }

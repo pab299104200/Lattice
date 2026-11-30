@@ -1142,8 +1142,9 @@ pub(crate) fn verification_commands(files: &[String], tests: &[String]) -> Vec<S
     if commands.is_empty() {
         commands.push("cd daemon && cargo test --workspace".to_string());
     }
-    commands.sort();
-    commands.dedup();
+    // Keep the ranked order: the first command covers the top files.
+    let mut seen = std::collections::HashSet::new();
+    commands.retain(|command| seen.insert(command.clone()));
     commands
 }
 
@@ -1182,8 +1183,6 @@ pub(crate) fn bundle_from_task(
             }
         }
     }
-    commands.sort();
-    commands.dedup();
     WorkflowBundle {
         overview: task.overview.clone(),
         ranked_pivots: task

@@ -393,7 +393,7 @@ fn extract_inline_code_references(body: &str) -> Vec<String> {
             break;
         };
         let end = start + end_rel;
-        let candidate = body[start..end].trim();
+        let candidate = normalize_code_reference(body[start..end].trim());
         if looks_like_reference(candidate) {
             refs.push(candidate.to_string());
         }
@@ -403,6 +403,34 @@ fn extract_inline_code_references(body: &str) -> Vec<String> {
     refs.sort();
     refs.dedup();
     refs
+}
+
+/// Reduce an inline code span written in call or type syntax to the identifier
+/// the graph resolver matches on. SSOT docs reference code as
+/// `evaluate_policy()`, `policy_to_resolved(policy)`, `String(50)`, or
+/// `auth/identity_resolver.py:IdentityResolver.resolve()`. The resolver keys on
+/// the last `.`-separated segment, so a trailing argument list must go, and a
+/// `path.py:` prefix must go when an identifier follows it (a bare path such as
+/// `security/deps.py` is left alone so it can still match the file).
+///
+/// Only a single trailing `(...)` is stripped, and only when it closes the span
+/// and the part before it is non-empty; anything else is returned unchanged so
+/// `looks_like_reference` can reject it as prose.
+fn normalize_code_reference(candidate: &str) -> &str {
+    let mut name = candidate;
+    if name.ends_with(')') {
+        if let Some(open) = name.find('(') {
+            if open > 0 && !name[open + 1..name.len() - 1].contains(['(', ')']) {
+                name = name[..open].trim_end();
+            }
+        }
+    }
+    if let Some((path, ident)) = name.rsplit_once(':') {
+        if path.contains('.') && !ident.is_empty() && !ident.contains('/') {
+            name = ident;
+        }
+    }
+    name
 }
 
 fn looks_like_reference(candidate: &str) -> bool {

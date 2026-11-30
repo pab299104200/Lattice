@@ -20,6 +20,7 @@ mod index_health;
 mod index_work;
 mod install;
 mod install_project;
+mod install_semantic;
 mod lifecycle_log;
 mod memory_attribution;
 mod memory_retention_runtime;
@@ -79,8 +80,8 @@ use runtime_support::build_incremental_index_for_roots;
 use runtime_support::{
     background_vector_sync_enabled, build_incremental_index_for_roots_with_cache_budgeted_base,
     load_incremental_manifest, max_warm_graph_bytes, max_warm_graph_files,
-    persist_incremental_cache, BaseReuseContext, IncrementalIndexResult, ParsedCacheRuntime,
-    WARM_GRAPH_BYTE_LIMIT_ENV, WARM_GRAPH_FILE_LIMIT_ENV,
+    persist_incremental_cache_checked, validate_incremental_publication, BaseReuseContext,
+    ParsedCacheRuntime, PersistOutcome, WARM_GRAPH_BYTE_LIMIT_ENV, WARM_GRAPH_FILE_LIMIT_ENV,
 };
 use watcher_health::WatcherHealth;
 
@@ -546,6 +547,10 @@ pub(crate) async fn build_workspace_runtime(
                 vec![ws_root.clone()]
             };
             let mut cold_index_attempt: u32 = 0;
+            // Committed-parse reuse depends on Git state, which an agent can
+            // change at any moment; once it moves under a build, rebuild from
+            // worktree sources, which publish regardless of Git.
+            let mut reuse_base = true;
             // Cold startup index with bounded exponential-backoff retry. A
             // transient failure (a flaky worker, a persist blocked by a
             // concurrent writer) must not leave the workspace stuck at an empty
@@ -559,7 +564,7 @@ pub(crate) async fn build_workspace_runtime(
                 let roots = roots.clone();
                 let parsed_cache_attempt = parsed_cache_bg.clone();
                 let resource_budget = index_work_bg.resource_budget();
-                let base_reuse_attempt = base_reuse.clone();
+                let base_reuse_attempt = base_reuse.clone().filter(|_| reuse_base);
                 let runtime_guard = runtime_work_bg.begin();
                 let child_permit = Arc::clone(&index_permit);
                 let built = tokio::task::spawn_blocking(move || {
@@ -577,9 +582,59 @@ pub(crate) async fn build_workspace_runtime(
 
                 let retryable_error: String = match built {
                     Ok(Ok(incremental)) => {
-                        match persist_incremental_cache(&graph_store_bg, incremental).await {
-                            Some(incremental) => break 'attempts incremental,
-                            None => "persisting the index generation failed".to_string(),
+                        let (mut incremental, valid) =
+                            validate_incremental_publication(incremental).await;
+                        if !valid {
+                            if reuse_base {
+                                reuse_base = false;
+                                continue 'attempts;
+                            }
+                            "a source changed during indexing".to_string()
+                        } else {
+                            // Serve the checked generation from memory now;
+                            // saving it to disk takes about as long as building
+                            // it, and the first query should not wait for that.
+                            index_health_bg.replace_from_report(&incremental.index_report);
+                            {
+                                let parsed_files = std::mem::take(&mut incremental.parsed_files);
+                                let mut idx = indexer_bg.lock().await;
+                                idx.replace_shared_index(
+                                    Arc::clone(&incremental.graph),
+                                    parsed_files,
+                                );
+                            }
+                            let new_graph = {
+                                let idx = indexer_bg.lock().await;
+                                idx.graph_arc()
+                            };
+                            let stats = new_graph.stats();
+                            tracing::info!(
+                                "Graph ready for {}: {} nodes, {} edges, {} files",
+                                ws_root.display(),
+                                stats.node_count,
+                                stats.edge_count,
+                                stats.file_count
+                            );
+                            if let Ok(mut graph) = compaction_graph_bg.lock() {
+                                *graph = Arc::clone(&new_graph);
+                            }
+                            engine_bg.lock().await.update_graph_arc(new_graph);
+                            let changed_count = incremental.changed_count;
+                            let saving = std::time::Instant::now();
+                            match persist_incremental_cache_checked(&graph_store_bg, incremental, false)
+                                .await
+                            {
+                                PersistOutcome::Published(_) => tracing::info!(
+                                    elapsed_ms = saving.elapsed().as_millis() as u64,
+                                    "Index saved to disk for {}",
+                                    ws_root.display()
+                                ),
+                                PersistOutcome::BaseChanged | PersistOutcome::Failed => tracing::warn!(
+                                    "Index for {} is served from memory but could not be saved; the next start indexes again",
+                                    ws_root.display()
+                                ),
+                            }
+                            break 'attempts changed_count;
                         }
                     }
                     Ok(Err(error)) => {
@@ -619,40 +674,8 @@ pub(crate) async fn build_workspace_runtime(
                     }
                 }
             };
-            let IncrementalIndexResult {
-                graph: incremental_graph,
-                parsed_files,
-                changed_count,
-                index_report,
-                ..
-            } = incremental;
-            index_health_bg.replace_from_report(&index_report);
-            {
-                let mut idx = indexer_bg.lock().await;
-                idx.replace_shared_index(incremental_graph, parsed_files);
-            }
-            let files_indexed = changed_count;
+            let files_indexed = incremental;
             tracing::info!("Indexed {} files total", files_indexed);
-
-            {
-                let new_graph = {
-                    let idx = indexer_bg.lock().await;
-                    idx.graph_arc()
-                };
-                let stats = new_graph.stats();
-                tracing::info!(
-                    "Graph ready for {}: {} nodes, {} edges, {} files",
-                    ws_root.display(),
-                    stats.node_count,
-                    stats.edge_count,
-                    stats.file_count
-                );
-                if let Ok(mut graph) = compaction_graph_bg.lock() {
-                    *graph = Arc::clone(&new_graph);
-                }
-                let mut eng = engine_bg.lock().await;
-                eng.update_graph_arc(new_graph);
-            }
 
             // A successful startup publication is itself a health-fact input,
             // even when no source file changed relative to the warm manifest.
@@ -725,14 +748,49 @@ pub(crate) async fn build_workspace_runtime(
                                 let eng = engine_bg.lock().await;
                                 eng.graph().clone()
                             };
-                            if let Some(index) = vector_index_bg.as_ref() {
-                                if let Err(e) = crate::vector_sync::sync_full_graph_embeddings(
-                                    &graph_snapshot,
-                                    emb.as_ref(),
-                                    index.as_ref(),
-                                ) {
-                                    tracing::warn!("Failed to sync semantic index: {}", e);
+                            if let Some(index) = vector_index_bg.clone() {
+                                // Queries do not wait for embeddings: the graph
+                                // answers now, and vectors join as they are
+                                // written. A restart with an unchanged graph
+                                // embeds nothing.
+                                indexing_bg.store(false, std::sync::atomic::Ordering::Relaxed);
+                                index_readiness_bg.mark_ready();
+                                tracing::info!(
+                                    "Background indexing complete for {}",
+                                    ws_root.display()
+                                );
+                                // Embedding a large repository takes minutes;
+                                // it must not hold the index-work slot that
+                                // other workspaces need to index.
+                                drop(index_permit);
+                                let emb = Arc::clone(&emb);
+                                let workspace = ws_root.display().to_string();
+                                let index_work_for_sync = Arc::clone(&index_work_bg);
+                                let synced = tokio::task::spawn_blocking(move || {
+                                    crate::vector_sync::sync_full_graph_embeddings_paced(
+                                        &graph_snapshot,
+                                        emb.as_ref(),
+                                        index.as_ref(),
+                                        &|| index_work_for_sync.snapshot().active_jobs > 0,
+                                        crate::vector_sync::BACKGROUND_YIELD_POLL,
+                                    )
+                                })
+                                .await;
+                                match synced {
+                                    Ok(Ok(stats)) => tracing::info!(
+                                        mode = stats.mode,
+                                        embedded_nodes = stats.embedded_nodes,
+                                        elapsed_ms = stats.elapsed_ms as u64,
+                                        "Background semantic sync finished for {workspace}"
+                                    ),
+                                    Ok(Err(e)) => {
+                                        tracing::warn!("Failed to sync semantic index: {}", e)
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("Semantic sync worker failed: {}", e)
+                                    }
                                 }
+                                return;
                             } else {
                                 tracing::info!(
                                     "No vector index configured, semantic search disabled"
@@ -740,7 +798,7 @@ pub(crate) async fn build_workspace_runtime(
                             }
                         } else {
                             tracing::info!(
-                                "Background semantic sync disabled for {}; set LATTICE_ENABLE_BACKGROUND_VECTOR_SYNC=1 to enable",
+                                "Background semantic sync disabled for {} (LATTICE_ENABLE_BACKGROUND_VECTOR_SYNC=0)",
                                 ws_root.display()
                             );
                         }

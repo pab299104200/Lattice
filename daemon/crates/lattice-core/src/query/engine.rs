@@ -303,6 +303,18 @@ impl QueryEngine {
         self.clone()
     }
 
+    /// A snapshot with an empty query history. The adaptive budget grows by
+    /// 500 tokens per repeat of the same query text; an answer that must be
+    /// the same for every ask (a change request an agent re-sends) cannot use
+    /// it. The live engine's history is not touched.
+    #[must_use]
+    pub fn snapshot_without_history(&self) -> Self {
+        Self {
+            query_history: Arc::new(Mutex::new(HashMap::new())),
+            ..self.clone()
+        }
+    }
+
     /// Capture the current immutable graph generation without copying it.
     ///
     /// This is useful to callers that need a stable structural view but do not
@@ -352,7 +364,17 @@ impl QueryEngine {
         // begin_host_patching in patch_pipeline.py when the query mentions "patch" —
         // even when function names don't match any query word directly.
         // Seed scores are IDF-weighted: files matching rare query words score higher.
-        if intent == QueryIntent::Explore {
+        //
+        // When keyword matching found fewer than 3 implementation seeds, this
+        // also runs for other intents, and a single path match is accepted: a
+        // change request such as "let FIDO2 login succeed..." names its module
+        // (`mfa/fido2.py`) and little else.
+        let sparse_seeds = seed_hits
+            .iter()
+            .filter(|(id, _)| !is_test_file(&id.file))
+            .count()
+            < BODY_FALLBACK_MIN_HITS;
+        if intent == QueryIntent::Explore || sparse_seeds {
             let q_word_storage = extract_query_terms(&clean_query);
             let q_words: Vec<&str> = q_word_storage.iter().map(|word| word.as_str()).collect();
 
@@ -435,7 +457,7 @@ impl QueryEngine {
                     // With many query words, a single file-path match is almost certainly
                     // coincidental. Shorter queries (2-4 words) keep the 1-match threshold
                     // since each word carries more signal.
-                    if q_words.len() >= 5 && match_count < 2 {
+                    if q_words.len() >= 5 && match_count < 2 && !sparse_seeds {
                         continue;
                     }
 
@@ -513,6 +535,27 @@ impl QueryEngine {
                 // found through normal graph traversal from domain-specific seeds.
                 // Blind centrality promotion caused get_db/get_current_user to leak
                 // into every query regardless of relevance.
+            }
+        }
+
+        // Step 2c: names, signatures and module paths found almost nothing:
+        // look for the query's rare words inside identifiers in code bodies.
+        // Model fields such as `daily_quota_minutes` live only there. This
+        // runs last because it is the weakest evidence.
+        if embedding.is_none()
+            && seed_hits
+                .iter()
+                .filter(|(id, _)| !is_test_file(&id.file))
+                .count()
+                < BODY_FALLBACK_MIN_HITS
+        {
+            let word_storage = extract_query_terms(&clean_query);
+            let words: Vec<&str> = word_storage.iter().map(String::as_str).collect();
+            let all_nodes = self.graph.all_nodes();
+            for (id, score) in body_word_fallback(&all_nodes, &words, prefer_markdown_results) {
+                if !seed_hits.iter().any(|(existing, _)| *existing == id) {
+                    seed_hits.push((id, score));
+                }
             }
         }
 
@@ -830,7 +873,19 @@ impl QueryEngine {
                 // "flexible") → capped. But "get_password_hash" has only 1 unmatched
                 // ("hash") → no penalty. The 2+ threshold prevents collateral damage
                 // to descriptive names while catching wrong-subsystem matches.
-                if unmatched_strong_parts(&node.name, &scoring_q_words) >= 2 {
+                // A keyword seed with no query word in its name, signature or
+                // path was found by its body (`body_word_fallback`); its name
+                // cannot match the query by construction, so the cap would
+                // always discard it.
+                let body_only_seed = embedding.is_none()
+                    && seed_hit_ids.contains(id)
+                    && !has_keyword_coherence(
+                        &node.name,
+                        &node.signature,
+                        &node.file,
+                        &scoring_q_words,
+                    );
+                if !body_only_seed && unmatched_strong_parts(&node.name, &scoring_q_words) >= 2 {
                     score = score.min(0.04);
                 }
 
@@ -2457,6 +2512,120 @@ pub(super) fn query_prefers_markdown_results(query: &str) -> bool {
                 || token.starts_with("docs/")
                 || token.ends_with(".md")
         })
+}
+
+/// `query` relaxes path seeding and reads code bodies only when names and
+/// signatures yield fewer implementation seeds than this, so ordinary queries
+/// keep their ranking and cost.
+const BODY_FALLBACK_MIN_HITS: usize = 3;
+/// Highest score a body-only match reaches; name and signature matches stay ahead.
+const BODY_FALLBACK_MAX_SCORE: f64 = 0.3;
+
+fn fold_plural(word: &str) -> &str {
+    if word.len() > 4 && word.ends_with('s') && !word.ends_with("ss") {
+        &word[..word.len() - 1]
+    } else {
+        word
+    }
+}
+
+/// Lower-case, plural-folded segments of the compound identifiers in a body
+/// (`daily_quota_minutes` -> daily, quota, minute; `dailyQuota` -> daily,
+/// quota). Plain prose words in comments and docstrings are not identifiers
+/// and are left out.
+fn identifier_segments(body: &str) -> HashSet<String> {
+    let mut segments = HashSet::new();
+    for token in body.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+        let compound = token.contains('_')
+            || token
+                .chars()
+                .zip(token.chars().skip(1))
+                .any(|(a, b)| a.is_lowercase() && b.is_uppercase());
+        if !compound {
+            continue;
+        }
+        for piece in token.split('_').filter(|piece| !piece.is_empty()) {
+            for part in split_identifier(piece) {
+                let part = part.to_lowercase();
+                segments.insert(fold_plural(&part).to_string());
+            }
+        }
+    }
+    segments
+}
+
+/// Score non-test nodes whose bodies use the query's rare plain words inside
+/// identifiers, when no non-test symbol name or signature contains them. A word is rare when it occurs in at
+/// least one body and in at most 2% of them (or 8, for small graphs); common
+/// words would match half the repository.
+fn body_word_fallback(
+    nodes: &[&GraphNode],
+    query_words: &[&str],
+    prefer_markdown_results: bool,
+) -> Vec<(SymbolId, f64)> {
+    let mut words: Vec<&str> = query_words
+        .iter()
+        .filter(|word| word.len() >= 4 && !word.contains('_'))
+        .map(|word| fold_plural(word))
+        .collect();
+    words.sort_unstable();
+    words.dedup();
+    if words.is_empty() {
+        return Vec::new();
+    }
+
+    // Tests name the behaviour but are not the code that implements it; they
+    // are found separately by test discovery.
+    let candidates: Vec<(&GraphNode, HashSet<String>)> = nodes
+        .iter()
+        .filter(|node| !is_test_file(&node.file))
+        .filter(|node| prefer_markdown_results || !is_markdown_node(node))
+        .map(|node| (*node, identifier_segments(&node.body)))
+        .collect();
+    let total = candidates.len().max(1) as f64;
+    let rare_limit = (candidates.len() / 50).max(8);
+    let weighted: Vec<(&str, f64)> = words
+        .iter()
+        // Words that name or signature matching can already see were scored
+        // (and possibly rejected) there; the body pass only fills the gap.
+        .filter(|word| {
+            !nodes
+                .iter()
+                .filter(|node| !is_test_file(&node.file))
+                .any(|node| {
+                    node.name.to_lowercase().contains(*word)
+                        || node.signature.to_lowercase().contains(*word)
+                })
+        })
+        .filter_map(|word| {
+            let df = candidates
+                .iter()
+                .filter(|(_, segments)| segments.contains(*word))
+                .count();
+            (df > 0 && df <= rare_limit).then(|| (*word, (total / df as f64).ln().max(0.1)))
+        })
+        .collect();
+    let max_possible: f64 = weighted.iter().map(|(_, idf)| idf).sum();
+    if max_possible <= 0.0 {
+        return Vec::new();
+    }
+
+    candidates
+        .iter()
+        .filter_map(|(node, segments)| {
+            let matched: f64 = weighted
+                .iter()
+                .filter(|(word, _)| segments.contains(*word))
+                .map(|(_, idf)| idf)
+                .sum();
+            (matched > 0.0).then(|| {
+                (
+                    node.id.clone(),
+                    BODY_FALLBACK_MAX_SCORE * matched / max_possible,
+                )
+            })
+        })
+        .collect()
 }
 
 fn extract_query_terms(query: &str) -> Vec<String> {

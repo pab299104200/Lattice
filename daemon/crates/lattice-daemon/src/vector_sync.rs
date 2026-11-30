@@ -4,7 +4,7 @@ use lattice_core::graph::{CodeGraph, GraphNode};
 use lattice_core::storage::{VectorIndex, VectorScope};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MAX_EMBED_TEXT_CHARS: usize = 1800;
 const MAX_BODY_SUMMARY_CHARS: usize = 420;
@@ -78,10 +78,160 @@ impl VectorSyncStats {
     }
 }
 
+/// Bring the vector index in line with the whole graph. When the index and
+/// the published membership already describe an earlier generation, only
+/// files whose embedding inputs changed are re-embedded and files no longer
+/// in the graph lose their vectors; otherwise the index is rebuilt.
 pub(crate) fn sync_full_graph_embeddings(
     graph: &CodeGraph,
     embedding_engine: &dyn EmbeddingProvider,
     vector_index: &dyn VectorIndex,
+) -> Result<VectorSyncStats> {
+    sync_full_graph_embeddings_paced(
+        graph,
+        embedding_engine,
+        vector_index,
+        &|| false,
+        Duration::ZERO,
+    )
+}
+
+/// Symbols embedded between two checks of `yield_to`: about 1.5 s of CPU
+/// for the MiniLM model on four threads, so index work waits at most that.
+pub(crate) const BACKGROUND_EMBED_CHUNK: usize = 64;
+/// How often a background sync checks whether index work has finished.
+pub(crate) const BACKGROUND_YIELD_POLL: Duration = Duration::from_millis(200);
+/// Longest a background sync waits for index work before one more chunk.
+const MAX_YIELD_PER_CHUNK: Duration = Duration::from_secs(60);
+
+/// [`sync_full_graph_embeddings`] that gives way to other work: before each
+/// chunk of `BACKGROUND_EMBED_CHUNK` texts it waits, in steps of `poll`, while
+/// `yield_to` is true (up to `MAX_YIELD_PER_CHUNK`). The first embedding of a
+/// large repository takes minutes of CPU; indexing must not wait behind it.
+pub(crate) fn sync_full_graph_embeddings_paced(
+    graph: &CodeGraph,
+    embedding_engine: &dyn EmbeddingProvider,
+    vector_index: &dyn VectorIndex,
+    yield_to: &dyn Fn() -> bool,
+    poll: Duration,
+) -> Result<VectorSyncStats> {
+    let pace = Pace { yield_to, poll };
+    if let Some(stats) = reconcile_with_published(graph, embedding_engine, vector_index, &pace)? {
+        return Ok(stats);
+    }
+    rebuild_all_embeddings(graph, embedding_engine, vector_index, &pace)
+}
+
+struct Pace<'a> {
+    yield_to: &'a dyn Fn() -> bool,
+    poll: Duration,
+}
+
+impl Pace<'_> {
+    fn none() -> Pace<'static> {
+        Pace {
+            yield_to: &|| false,
+            poll: Duration::ZERO,
+        }
+    }
+
+    fn wait(&self) {
+        let started = Instant::now();
+        while (self.yield_to)() && started.elapsed() < MAX_YIELD_PER_CHUNK {
+            std::thread::sleep(self.poll);
+        }
+    }
+}
+
+/// `None` when there is no earlier generation to reconcile with.
+fn reconcile_with_published(
+    graph: &CodeGraph,
+    embedding_engine: &dyn EmbeddingProvider,
+    vector_index: &dyn VectorIndex,
+    pace: &Pace<'_>,
+) -> Result<Option<VectorSyncStats>> {
+    let started = Instant::now();
+    // A changed model identity clears the stored vectors here, which makes
+    // every file count as changed below.
+    if let Some(identity) = embedding_engine.storage_identity()? {
+        vector_index.bind_embedding_identity(&identity)?;
+    }
+    let Some(published) = embedding_engine.published_membership()? else {
+        return Ok(None);
+    };
+    let Some(stored) = vector_index.stored_file_counts()? else {
+        return Ok(None);
+    };
+    if published.is_empty() || stored.is_empty() {
+        return Ok(None);
+    }
+    let nodes = graph.all_nodes();
+    let mut by_file: BTreeMap<&str, Vec<&GraphNode>> = BTreeMap::new();
+    for node in &nodes {
+        by_file.entry(node.file.as_str()).or_default().push(*node);
+    }
+    let mut changed: Vec<String> = Vec::new();
+    for (file, file_nodes) in &by_file {
+        let mut ignored = UpsertBatchStats::default();
+        let targets = embedding_targets(file_nodes, &mut ignored);
+        let mut same = stored.get(*file).copied() == Some(targets.len());
+        if same {
+            for (text, file, name, offset, scope) in &targets {
+                let member = member_id(file, *scope, name, *offset);
+                match embedding_engine.object_key(text)? {
+                    Some(key) if published.get(&member) == Some(&key) => {}
+                    Some(_) => {
+                        same = false;
+                        break;
+                    }
+                    // Without keys nothing can be compared.
+                    None => return Ok(None),
+                }
+            }
+        }
+        if !same {
+            changed.push((*file).to_string());
+        }
+    }
+    for file in stored.keys() {
+        if !by_file.contains_key(file.as_str()) {
+            changed.push(file.clone());
+        }
+    }
+    if changed.is_empty() {
+        let stats = VectorSyncStats::from_upsert(
+            "unchanged",
+            vector_index.implementation_name(),
+            graph.node_count(),
+            0,
+            0,
+            UpsertBatchStats::default(),
+            started.elapsed().as_millis(),
+        );
+        tracing::info!(
+            target: "lattice.vector_sync",
+            mode = stats.mode,
+            graph_nodes = stats.graph_nodes,
+            files = by_file.len(),
+            elapsed_ms = stats.elapsed_ms as u64,
+            "Semantic vectors already match the graph"
+        );
+        return Ok(Some(stats));
+    }
+    Ok(Some(sync_changed_files_paced(
+        graph,
+        &changed,
+        embedding_engine,
+        vector_index,
+        pace,
+    )?))
+}
+
+fn rebuild_all_embeddings(
+    graph: &CodeGraph,
+    embedding_engine: &dyn EmbeddingProvider,
+    vector_index: &dyn VectorIndex,
+    pace: &Pace<'_>,
 ) -> Result<VectorSyncStats> {
     let _publication = embedding_engine.publication_lease()?;
     let _vector_publication = vector_index.begin_publication()?;
@@ -95,6 +245,7 @@ pub(crate) fn sync_full_graph_embeddings(
         graph.all_nodes().into_iter(),
         embedding_engine,
         vector_index,
+        pace,
     )?;
     vector_index.flush()?;
     embedding_engine.publish_membership(&batch.memberships, true, &[])?;
@@ -131,6 +282,22 @@ pub(crate) fn sync_changed_files_embeddings(
     embedding_engine: &dyn EmbeddingProvider,
     vector_index: &dyn VectorIndex,
 ) -> Result<VectorSyncStats> {
+    sync_changed_files_paced(
+        graph,
+        changed_files,
+        embedding_engine,
+        vector_index,
+        &Pace::none(),
+    )
+}
+
+fn sync_changed_files_paced(
+    graph: &CodeGraph,
+    changed_files: &[String],
+    embedding_engine: &dyn EmbeddingProvider,
+    vector_index: &dyn VectorIndex,
+    pace: &Pace<'_>,
+) -> Result<VectorSyncStats> {
     let _publication = embedding_engine.publication_lease()?;
     let _vector_publication = vector_index.begin_publication()?;
     if let Some(identity) = embedding_engine.storage_identity()? {
@@ -163,6 +330,7 @@ pub(crate) fn sync_changed_files_embeddings(
             .filter(|node| changed.contains(node.file.as_str())),
         embedding_engine,
         vector_index,
+        pace,
     )?;
     vector_index.flush()?;
     let remove_prefixes: Vec<String> = changed
@@ -203,11 +371,23 @@ fn upsert_graph_nodes<'a>(
     nodes: impl IntoIterator<Item = &'a GraphNode>,
     embedding_engine: &dyn EmbeddingProvider,
     vector_index: &dyn VectorIndex,
+    pace: &Pace<'_>,
 ) -> Result<UpsertBatchStats> {
     let collected_nodes: Vec<&GraphNode> = nodes.into_iter().collect();
     let mut stats = UpsertBatchStats::default();
-    let mut targets: Vec<(String, String, String, usize, VectorScope)> = Vec::new();
-    for node in &collected_nodes {
+    let targets = embedding_targets(&collected_nodes, &mut stats);
+    embed_and_upsert(targets, stats, embedding_engine, vector_index, pace)
+}
+
+type EmbeddingTarget = (String, String, String, usize, VectorScope);
+
+/// The texts to embed for `collected_nodes`: one per symbol, one summary per file.
+fn embedding_targets(
+    collected_nodes: &[&GraphNode],
+    stats: &mut UpsertBatchStats,
+) -> Vec<EmbeddingTarget> {
+    let mut targets: Vec<EmbeddingTarget> = Vec::new();
+    for node in collected_nodes {
         let text = build_embedding_text(node);
         let payload_chars = text.chars().count();
         stats.nodes_considered += 1;
@@ -223,7 +403,7 @@ fn upsert_graph_nodes<'a>(
     }
 
     let mut file_nodes: BTreeMap<&str, Vec<&GraphNode>> = BTreeMap::new();
-    for node in &collected_nodes {
+    for node in collected_nodes {
         file_nodes
             .entry(node.file.as_str())
             .or_default()
@@ -250,33 +430,49 @@ fn upsert_graph_nodes<'a>(
         ));
     }
 
-    let texts: Vec<&str> = targets.iter().map(|target| target.0.as_str()).collect();
-    match embedding_engine.embed_batch(&texts) {
-        Ok(vectors) if vectors.len() == targets.len() => {
-            for ((_, file, name, offset, scope), vector) in targets.iter().zip(vectors) {
-                vector_index.upsert_vector_in_scope(file, name, *offset, *scope, &vector)?;
-                stats.embedded_nodes += 1;
-            }
-            for (text, file, name, offset, scope) in &targets {
-                if let Some(key) = embedding_engine.object_key(text)? {
-                    stats.memberships.insert(
-                        format!(
-                            "{}{:?}:{name}:{offset}",
-                            membership_file_prefix(file),
-                            scope
-                        ),
-                        key,
-                    );
+    targets
+}
+
+fn member_id(file: &str, scope: VectorScope, name: &str, offset: usize) -> String {
+    format!(
+        "{}{:?}:{name}:{offset}",
+        membership_file_prefix(file),
+        scope
+    )
+}
+
+fn embed_and_upsert(
+    targets: Vec<EmbeddingTarget>,
+    mut stats: UpsertBatchStats,
+    embedding_engine: &dyn EmbeddingProvider,
+    vector_index: &dyn VectorIndex,
+    pace: &Pace<'_>,
+) -> Result<UpsertBatchStats> {
+    for chunk in targets.chunks(BACKGROUND_EMBED_CHUNK) {
+        pace.wait();
+        let texts: Vec<&str> = chunk.iter().map(|target| target.0.as_str()).collect();
+        match embedding_engine.embed_batch(&texts) {
+            Ok(vectors) if vectors.len() == chunk.len() => {
+                for ((_, file, name, offset, scope), vector) in chunk.iter().zip(vectors) {
+                    vector_index.upsert_vector_in_scope(file, name, *offset, *scope, &vector)?;
+                    stats.embedded_nodes += 1;
+                }
+                for (text, file, name, offset, scope) in chunk {
+                    if let Some(key) = embedding_engine.object_key(text)? {
+                        stats
+                            .memberships
+                            .insert(member_id(file, *scope, name, *offset), key);
+                    }
                 }
             }
-        }
-        Ok(vectors) => {
-            stats.failed_nodes += targets.len();
-            tracing::warn!(expected = targets.len(), actual = vectors.len(), "Embedding provider returned an incomplete batch; semantic vectors were not published and lexical retrieval remains available");
-        }
-        Err(err) => {
-            stats.failed_nodes += targets.len();
-            tracing::warn!(error = %err, failed_nodes = targets.len(), "Embedding batch failed; lexical retrieval remains available");
+            Ok(vectors) => {
+                stats.failed_nodes += chunk.len();
+                tracing::warn!(expected = chunk.len(), actual = vectors.len(), "Embedding provider returned an incomplete batch; those vectors were not published and lexical retrieval remains available");
+            }
+            Err(err) => {
+                stats.failed_nodes += chunk.len();
+                tracing::warn!(error = %err, failed_nodes = chunk.len(), "Embedding batch failed; lexical retrieval remains available");
+            }
         }
     }
     Ok(stats)
@@ -663,6 +859,231 @@ def upsert_renewal_policy(org_id, payload):
             is_exported: false,
             language: Language::Python,
             last_modified: 0,
+        }
+    }
+
+    /// agents-py: every daemon restart ran a "full" sync that cleared the
+    /// index and re-embedded all 23,534 vectors (~51 s), with nothing changed.
+    /// A full sync over a published, matching index now embeds nothing; a
+    /// changed file re-embeds only that file; a deleted file loses its vectors.
+    mod incremental {
+        use super::super::sync_full_graph_embeddings;
+        use lattice_core::embeddings::EmbeddingProvider;
+        use lattice_core::error::LatticeError;
+        use lattice_core::graph::builder::GraphBuilder;
+        use lattice_core::graph::CodeGraph;
+        use lattice_core::parser::parse_file;
+        use lattice_core::storage::{VectorIndex, VectorScope, VectorSearchResult};
+        use sha2::{Digest, Sha256};
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Provider {
+            embedded: Mutex<usize>,
+            membership: Mutex<BTreeMap<String, String>>,
+        }
+        impl EmbeddingProvider for Provider {
+            fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+                Ok(vec![1.0, 0.0])
+            }
+            fn embed_batch(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+                *self.embedded.lock().unwrap() += texts.len();
+                Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+            }
+            fn object_key(&self, text: &str) -> anyhow::Result<Option<String>> {
+                Ok(Some(format!("{:x}", Sha256::digest(text.as_bytes()))))
+            }
+            fn publish_membership(
+                &self,
+                members: &BTreeMap<String, String>,
+                replace: bool,
+                remove_prefixes: &[String],
+            ) -> anyhow::Result<()> {
+                let mut current = self.membership.lock().unwrap();
+                if replace {
+                    current.clear();
+                }
+                current.retain(|member, _| {
+                    !remove_prefixes
+                        .iter()
+                        .any(|p| member.starts_with(p.as_str()))
+                });
+                current.extend(members.iter().map(|(k, v)| (k.clone(), v.clone())));
+                Ok(())
+            }
+            fn published_membership(&self) -> anyhow::Result<Option<BTreeMap<String, String>>> {
+                Ok(Some(self.membership.lock().unwrap().clone()))
+            }
+        }
+
+        #[derive(Default)]
+        struct Index {
+            vectors: Mutex<BTreeMap<(String, String, usize), ()>>,
+            clears: Mutex<usize>,
+        }
+        impl VectorIndex for Index {
+            fn initialize(&self, _dimension: usize) -> Result<(), LatticeError> {
+                Ok(())
+            }
+            fn bind_embedding_identity(&self, _identity: &str) -> Result<(), LatticeError> {
+                Ok(())
+            }
+            fn upsert_vector(
+                &self,
+                file: &str,
+                name: &str,
+                offset: usize,
+                _v: &[f32],
+            ) -> Result<(), LatticeError> {
+                self.vectors
+                    .lock()
+                    .unwrap()
+                    .insert((file.into(), name.into(), offset), ());
+                Ok(())
+            }
+            fn upsert_vector_in_scope(
+                &self,
+                file: &str,
+                name: &str,
+                offset: usize,
+                scope: VectorScope,
+                v: &[f32],
+            ) -> Result<(), LatticeError> {
+                let name = format!("{scope:?}:{name}");
+                self.upsert_vector(file, &name, offset, v)
+            }
+            fn delete_by_file(&self, file: &str) -> Result<(), LatticeError> {
+                self.vectors
+                    .lock()
+                    .unwrap()
+                    .retain(|(f, _, _), _| f != file);
+                Ok(())
+            }
+            fn clear_all(&self) -> Result<(), LatticeError> {
+                *self.clears.lock().unwrap() += 1;
+                self.vectors.lock().unwrap().clear();
+                Ok(())
+            }
+            fn search(
+                &self,
+                _q: &[f32],
+                _k: usize,
+            ) -> Result<Vec<VectorSearchResult>, LatticeError> {
+                Ok(Vec::new())
+            }
+            fn stored_file_counts(&self) -> Result<Option<BTreeMap<String, usize>>, LatticeError> {
+                let mut counts = BTreeMap::new();
+                for (file, _, _) in self.vectors.lock().unwrap().keys() {
+                    *counts.entry(file.clone()).or_insert(0) += 1;
+                }
+                Ok(Some(counts))
+            }
+            fn implementation_name(&self) -> &'static str {
+                "test"
+            }
+        }
+
+        fn graph(files: &[(&str, &str)]) -> CodeGraph {
+            let mut builder = GraphBuilder::new();
+            for (file, source) in files {
+                builder.add_file(parse_file(file, source).unwrap());
+            }
+            builder.build()
+        }
+
+        /// Three repos starting together: agents-py's first index took 39 s
+        /// instead of 18 s while Eagle's first embedding used the CPU. A
+        /// background sync now embeds in chunks and, before each chunk, waits
+        /// while index work is running anywhere in the daemon.
+        #[test]
+        fn a_background_sync_waits_for_index_work_between_chunks() {
+            let source: String = (0..600)
+                .map(|i| format!("def f{i}():\n    return {i}\n\n"))
+                .collect();
+            let graph = graph(&[("src/many.py", source.as_str())]);
+            let provider = Provider::default();
+            let index = Index::default();
+            let asked = std::cell::Cell::new(0usize);
+            let busy_for = std::cell::Cell::new(3usize);
+            let pace = || {
+                asked.set(asked.get() + 1);
+                if busy_for.get() > 0 {
+                    busy_for.set(busy_for.get() - 1);
+                    true
+                } else {
+                    false
+                }
+            };
+            let stats = super::super::sync_full_graph_embeddings_paced(
+                &graph,
+                &provider,
+                &index,
+                &pace,
+                std::time::Duration::from_millis(1),
+            )
+            .unwrap();
+            assert_eq!(
+                stats.embedded_nodes, 601,
+                "every symbol and the file summary"
+            );
+            let chunks = 601_usize.div_ceil(super::super::BACKGROUND_EMBED_CHUNK);
+            assert!(chunks >= 2);
+            assert_eq!(
+                asked.get(),
+                chunks + 3,
+                "asked before each chunk, again while busy"
+            );
+        }
+
+        #[test]
+        fn a_restart_with_nothing_changed_embeds_nothing() {
+            let a = (
+                "src/a.py",
+                "def one():\n    return 1\n\ndef two():\n    return 2\n",
+            );
+            let b = ("src/b.py", "def three():\n    return 3\n");
+            let c = ("src/c.py", "def four():\n    return 4\n");
+            let provider = Provider::default();
+            let index = Index::default();
+
+            let first = sync_full_graph_embeddings(&graph(&[a, b, c]), &provider, &index).unwrap();
+            let embedded_first = *provider.embedded.lock().unwrap();
+            assert!(
+                embedded_first >= 7,
+                "4 symbols + 3 file summaries: {embedded_first}"
+            );
+            assert_eq!(first.embedded_nodes, embedded_first);
+
+            *provider.embedded.lock().unwrap() = 0;
+            let clears = *index.clears.lock().unwrap();
+            let again = sync_full_graph_embeddings(&graph(&[a, b, c]), &provider, &index).unwrap();
+            assert_eq!(*provider.embedded.lock().unwrap(), 0, "nothing re-embedded");
+            assert_eq!(*index.clears.lock().unwrap(), clears, "index not cleared");
+            assert_eq!(again.mode, "unchanged");
+
+            // One file changed, one deleted: only the changed file is embedded.
+            let b2 = ("src/b.py", "def three():\n    return 33\n");
+            let synced = sync_full_graph_embeddings(&graph(&[a, b2]), &provider, &index).unwrap();
+            assert_eq!(synced.mode, "changed");
+            assert_eq!(
+                *provider.embedded.lock().unwrap(),
+                2,
+                "b.py symbol + summary"
+            );
+            let files: Vec<String> = index
+                .vectors
+                .lock()
+                .unwrap()
+                .keys()
+                .map(|(f, _, _)| f.clone())
+                .collect();
+            assert!(
+                !files.iter().any(|f| f == "src/c.py"),
+                "deleted file's vectors removed"
+            );
+            assert!(files.iter().any(|f| f == "src/b.py"));
+            assert_eq!(*index.clears.lock().unwrap(), clears);
         }
     }
 

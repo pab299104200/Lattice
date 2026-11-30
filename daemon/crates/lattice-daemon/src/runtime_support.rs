@@ -194,13 +194,35 @@ struct SourceFileRecord {
     size_bytes: i64,
 }
 
+/// On unless `LATTICE_ENABLE_BACKGROUND_VECTOR_SYNC` is `0`/`false`/`no`/`off`.
+/// The first sync of a repository embeds every symbol in the background;
+/// later syncs re-embed only changed files.
 pub(crate) fn background_vector_sync_enabled() -> bool {
-    matches!(
+    vector_sync_setting_enabled(
         std::env::var("LATTICE_ENABLE_BACKGROUND_VECTOR_SYNC")
             .ok()
             .as_deref(),
-        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
     )
+}
+
+fn vector_sync_setting_enabled(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "false" | "no" | "off")
+    )
+}
+
+#[cfg(test)]
+mod vector_sync_setting_tests {
+    #[test]
+    fn background_vector_sync_is_on_unless_turned_off() {
+        for value in [None, Some("1"), Some("true"), Some("yes"), Some("")] {
+            assert!(super::vector_sync_setting_enabled(value), "{value:?}");
+        }
+        for value in ["0", "false", "FALSE", "no", "off"] {
+            assert!(!super::vector_sync_setting_enabled(Some(value)), "{value}");
+        }
+    }
 }
 
 pub(crate) async fn load_incremental_manifest(
@@ -251,30 +273,83 @@ pub(crate) async fn persist_incremental_cache(
     graph_store: &Arc<Mutex<GraphStore>>,
     incremental: IncrementalIndexResult,
 ) -> Option<IncrementalIndexResult> {
+    match persist_incremental_cache_outcome(graph_store, incremental).await {
+        PersistOutcome::Published(incremental) => Some(*incremental),
+        PersistOutcome::BaseChanged | PersistOutcome::Failed => None,
+    }
+}
+
+/// How publishing a generation ended.
+pub(crate) enum PersistOutcome {
+    Published(Box<IncrementalIndexResult>),
+    /// Built from committed parses whose Git base or source changed before
+    /// publication. A rebuild from worktree sources does not depend on Git
+    /// state and can publish.
+    BaseChanged,
+    Failed,
+}
+
+pub(crate) async fn persist_incremental_cache_outcome(
+    graph_store: &Arc<Mutex<GraphStore>>,
+    incremental: IncrementalIndexResult,
+) -> PersistOutcome {
+    persist_incremental_cache_checked(graph_store, incremental, true).await
+}
+
+/// Whether a generation built from committed parses may be published: no
+/// reused source and no Git base changed since the build. Always true for a
+/// build from worktree sources.
+fn publication_still_valid(incremental: &IncrementalIndexResult) -> bool {
+    if incremental
+        .base_source_guards
+        .iter()
+        .any(|guard| !guard.revalidate())
+    {
+        tracing::warn!("A source changed during committed parse reuse; refusing graph publication");
+        return false;
+    }
+    if let Some(base) = &incremental.base_authority {
+        match base.revalidate() {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::info!(
+                    "Git state changed during base reuse; rebuilding from worktree sources"
+                );
+                return false;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not revalidate Git materialization after base reuse; rebuilding from worktree sources");
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Check a generation before it is served from memory, ahead of saving it.
+/// Returns the generation back with the verdict.
+pub(crate) async fn validate_incremental_publication(
+    incremental: IncrementalIndexResult,
+) -> (IncrementalIndexResult, bool) {
+    tokio::task::spawn_blocking(move || {
+        let valid = publication_still_valid(&incremental);
+        (incremental, valid)
+    })
+    .await
+    .expect("publication validation worker does not panic")
+}
+
+/// Save a generation. `revalidate` is false when the caller already checked
+/// it with [`validate_incremental_publication`] and is serving it.
+pub(crate) async fn persist_incremental_cache_checked(
+    graph_store: &Arc<Mutex<GraphStore>>,
+    incremental: IncrementalIndexResult,
+    revalidate: bool,
+) -> PersistOutcome {
     let graph_store = Arc::clone(graph_store);
     tokio::task::spawn_blocking(move || {
-        if incremental
-            .base_source_guards
-            .iter()
-            .any(|guard| !guard.revalidate())
-        {
-            tracing::warn!(
-                "A source changed during committed parse reuse; refusing graph publication"
-            );
-            return None;
-        }
-        if let Some(base) = &incremental.base_authority {
-            match base.revalidate() {
-                Ok(true) => {}
-                Ok(false) => {
-                    tracing::warn!("Git materialization changed during base reuse; refusing graph publication");
-                    return None;
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "could not revalidate Git materialization after base reuse; refusing graph publication");
-                    return None;
-                }
-            }
+        if revalidate && !publication_still_valid(&incremental) {
+            return PersistOutcome::BaseChanged;
         }
         let store = graph_store.blocking_lock();
         match store.save_index_snapshot_with_manifest(&incremental.graph, &incremental.file_index) {
@@ -300,11 +375,11 @@ pub(crate) async fn persist_incremental_cache(
                         Err(error) => tracing::warn!(%error, "could not revalidate Git base; refusing base manifest publication"),
                     }
                 }
-                Some(incremental)
+                PersistOutcome::Published(Box::new(incremental))
             },
             Err(error) => {
                 tracing::error!(%error, "Graph and manifest commit failed; keeping previously published generation");
-                None
+                PersistOutcome::Failed
             }
         }
     })
@@ -313,8 +388,7 @@ pub(crate) async fn persist_incremental_cache(
         tracing::error!(%error, "Incremental cache persistence worker failed; keeping the previously published graph");
         error
     })
-    .ok()
-    .flatten()
+    .unwrap_or(PersistOutcome::Failed)
 }
 
 pub(crate) fn build_incremental_index_for_roots(
@@ -1072,6 +1146,29 @@ mod tests {
             .unwrap();
     }
 
+    /// Stage every TypeScript file and commit on top of HEAD, as an agent does.
+    fn commit_next_typescript(root: &Path) {
+        let repository = git2::Repository::open(root).unwrap();
+        let mut index = repository.index().unwrap();
+        index
+            .add_all(["*.ts"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree = repository.find_tree(index.write_tree().unwrap()).unwrap();
+        let parent = repository.head().unwrap().peel_to_commit().unwrap();
+        let signature = git2::Signature::now("Lattice Test", "lattice@example.invalid").unwrap();
+        repository
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "agent",
+                &tree,
+                &[&parent],
+            )
+            .unwrap();
+    }
+
     fn commit_all_typescript(root: &Path) -> git2::Repository {
         let repository = git2::Repository::init(root).unwrap();
         let mut index = repository.index().unwrap();
@@ -1195,6 +1292,121 @@ mod tests {
         assert_eq!(cache.metrics.snapshot().writes, 0);
         assert_eq!(budget.snapshot().reserved_bytes, 0);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Agents commit and stage while Lattice indexes. A generation built from
+    /// committed parses whose Git base moved is refused, and the startup loop
+    /// used to back off and redo the same base-reuse build, which a busy agent
+    /// can keep invalidating. The refusal is now reported as such, so the
+    /// caller rebuilds from worktree sources, which do not depend on Git state.
+    #[tokio::test]
+    async fn a_base_that_moves_during_indexing_is_reported_for_a_source_rebuild() {
+        let fixture = tempfile::tempdir().unwrap();
+        std::fs::write(fixture.path().join("a.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(fixture.path().join("b.ts"), "export const b = 2;\n").unwrap();
+        commit_fixture(fixture.path());
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = ParsedCacheRuntime::open(&cache_dir.path().join("parsed-cache.db")).unwrap();
+        let context = |checkout: &str| BaseReuseContext {
+            repository_id: "fixture-repository".into(),
+            checkout_id: checkout.into(),
+            git_common_dir: fixture.path().join(".git"),
+        };
+        let seed = build_incremental_index_for_roots_with_cache_budgeted_base(
+            &[fixture.path().to_path_buf()],
+            None,
+            HashMap::new(),
+            &cache,
+            None,
+            Some(&context("seed")),
+        )
+        .unwrap();
+        let seed_store = Arc::new(Mutex::new(GraphStore::open_in_memory().unwrap()));
+        assert!(matches!(
+            persist_incremental_cache_outcome(&seed_store, seed).await,
+            PersistOutcome::Published(_)
+        ));
+
+        let reused = build_incremental_index_for_roots_with_cache_budgeted_base(
+            &[fixture.path().to_path_buf()],
+            None,
+            HashMap::new(),
+            &cache,
+            None,
+            Some(&context("agent")),
+        )
+        .unwrap();
+        assert_eq!(reused.parsed_cache.base_manifest_hits, 2);
+        // The agent commits before the generation is published.
+        std::fs::write(fixture.path().join("c.ts"), "export const c = 3;\n").unwrap();
+        commit_next_typescript(fixture.path());
+        let store = Arc::new(Mutex::new(GraphStore::open_in_memory().unwrap()));
+        assert!(matches!(
+            persist_incremental_cache_outcome(&store, reused).await,
+            PersistOutcome::BaseChanged
+        ));
+
+        // Rebuilt from sources, it publishes whatever Git does meanwhile.
+        let rebuilt = build_incremental_index_for_roots_with_cache_budgeted_base(
+            &[fixture.path().to_path_buf()],
+            None,
+            HashMap::new(),
+            &cache,
+            None,
+            None,
+        )
+        .unwrap();
+        std::fs::write(fixture.path().join("d.ts"), "export const d = 4;\n").unwrap();
+        commit_next_typescript(fixture.path());
+        assert!(matches!(
+            persist_incremental_cache_outcome(&store, rebuilt).await,
+            PersistOutcome::Published(_)
+        ));
+    }
+
+    /// django (2,354 files): the first query waited 32 s and got "indexing";
+    /// the generation was saved to disk before it was served. It is now checked,
+    /// served, then saved: a generation that passed the check is saved even if
+    /// Git moves before the save, because it is already the one being served.
+    #[tokio::test]
+    async fn a_checked_generation_is_saved_without_a_second_check() {
+        let fixture = tempfile::tempdir().unwrap();
+        std::fs::write(fixture.path().join("a.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(fixture.path().join("b.ts"), "export const b = 2;\n").unwrap();
+        commit_fixture(fixture.path());
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = ParsedCacheRuntime::open(&cache_dir.path().join("parsed-cache.db")).unwrap();
+        let context = |checkout: &str| BaseReuseContext {
+            repository_id: "fixture-repository".into(),
+            checkout_id: checkout.into(),
+            git_common_dir: fixture.path().join(".git"),
+        };
+        let build = |checkout: &str| {
+            build_incremental_index_for_roots_with_cache_budgeted_base(
+                &[fixture.path().to_path_buf()],
+                None,
+                HashMap::new(),
+                &cache,
+                None,
+                Some(&context(checkout)),
+            )
+            .unwrap()
+        };
+        let seed_store = Arc::new(Mutex::new(GraphStore::open_in_memory().unwrap()));
+        assert!(matches!(
+            persist_incremental_cache_outcome(&seed_store, build("seed")).await,
+            PersistOutcome::Published(_)
+        ));
+
+        let (checked, valid) = validate_incremental_publication(build("agent")).await;
+        assert!(valid);
+        std::fs::write(fixture.path().join("c.ts"), "export const c = 3;\n").unwrap();
+        commit_next_typescript(fixture.path());
+        let store = Arc::new(Mutex::new(GraphStore::open_in_memory().unwrap()));
+        assert!(matches!(
+            persist_incremental_cache_checked(&store, checked, false).await,
+            PersistOutcome::Published(_)
+        ));
     }
 
     #[tokio::test]

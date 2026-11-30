@@ -158,25 +158,58 @@ pub fn get_docs_capsule(
     symbols: &[String],
     limit: usize,
 ) -> DocsCapsule {
-    let query_tokens = tokenize(query);
-    let anchor_symbols: HashSet<String> = resolve_anchor_symbols(graph, symbols)
-        .into_iter()
-        .map(|value| value.to_lowercase())
-        .collect();
-    let anchor_files: HashSet<String> = resolve_anchor_files(graph, files)
-        .into_iter()
-        .map(|value| value.to_lowercase())
-        .collect();
     let all_nodes = graph.all_nodes();
     let doc_nodes: Vec<&GraphNode> = all_nodes
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|node| is_doc_node(node))
         .collect();
 
-    let mut docs = Vec::new();
-    for node in &doc_nodes {
-        let (score, reasons) =
-            score_doc_node(graph, node, &query_tokens, &anchor_files, &anchor_symbols);
+    // Code identifiers and source paths named in the task are anchors too: a
+    // long agent prompt that names `evaluate_policy` or `identity_resolver.py`
+    // should pull in the doc sections that reference that code.
+    let code_names: HashSet<String> = all_nodes
+        .iter()
+        .filter(|node| !is_doc_node(node))
+        .map(|node| node.name.to_lowercase())
+        .collect();
+    let (query_symbols, query_files) = query_code_anchors(query, &code_names);
+    let requested_symbols: Vec<String> = symbols.iter().cloned().chain(query_symbols).collect();
+    let requested_files: Vec<String> = files.iter().cloned().chain(query_files).collect();
+    let anchor_symbols: HashSet<String> = resolve_anchor_symbols(graph, &requested_symbols)
+        .into_iter()
+        .map(|value| value.to_lowercase())
+        .collect();
+    let anchor_files: HashSet<String> = resolve_anchor_files(graph, &requested_files)
+        .into_iter()
+        .map(|value| value.to_lowercase())
+        .collect();
+
+    let terms: Vec<DocTerms> = doc_nodes.iter().map(|node| doc_terms(node)).collect();
+    let weights = query_term_weights(&query_terms(query), &terms);
+    let avg_body_len = if terms.is_empty() {
+        1.0
+    } else {
+        (terms.iter().map(|t| t.body_len).sum::<usize>() as f64 / terms.len() as f64).max(1.0)
+    };
+
+    let doc_files: HashSet<&str> = doc_nodes.iter().map(|node| node.file.as_str()).collect();
+    let mut scored = Vec::new();
+    for (node, node_terms) in doc_nodes.iter().zip(&terms) {
+        let (mut score, mut reasons) = score_doc_node(
+            graph,
+            node,
+            node_terms,
+            &weights,
+            avg_body_len,
+            &anchor_files,
+            &anchor_symbols,
+        );
+        let (prior, why) = doc_location_prior(&node.file, &node.body, &doc_files);
+        if score > 0.0 && prior != 1.0 {
+            score *= prior;
+            reasons.push(format!("{why} (x{prior})"));
+        }
         if score <= 0.0 {
             continue;
         }
@@ -194,28 +227,53 @@ pub fn get_docs_capsule(
             .filter(|(_, edge)| matches!(edge, EdgeKind::LinksTo | EdgeKind::Mentions))
             .count();
 
-        docs.push(DocHit {
-            symbol: node.name.clone(),
-            kind: node.kind.short_code().to_string(),
-            file: node.file.clone(),
-            line: node.line,
-            end_line: node.end_line,
-            summary: node_preview(node),
-            score,
-            reasons,
-            backlink_count,
-            outgoing_count,
-        });
+        scored.push((
+            DocHit {
+                symbol: node.name.clone(),
+                kind: node.kind.short_code().to_string(),
+                file: node.file.clone(),
+                line: node.line,
+                end_line: node.end_line,
+                summary: node_preview(node),
+                score,
+                reasons,
+                backlink_count,
+                outgoing_count,
+            },
+            node_terms.content_key,
+        ));
     }
 
-    docs.sort_by(|a, b| {
+    // Ties prefer the shorter path, so an original beats its "name 2.md" copy.
+    scored.sort_by(|(a, _), (b, _)| {
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.file.len().cmp(&b.file.len()))
             .then_with(|| a.kind.cmp(&b.kind))
             .then_with(|| a.file.cmp(&b.file))
             .then_with(|| a.line.cmp(&b.line))
     });
+    // Identical content (conflict copies, vendored duplicates) is returned once.
+    let mut docs: Vec<DocHit> = Vec::new();
+    let mut kept_by_content: HashMap<u64, usize> = HashMap::new();
+    // A Markdown file yields a Document node and an H1 Section node with the
+    // same name; they point at the same place, so only the better one is kept.
+    let mut kept_locations: HashSet<(String, String)> = HashSet::new();
+    for (hit, content_key) in scored {
+        if !kept_locations.insert((hit.file.clone(), hit.symbol.clone())) {
+            continue;
+        }
+        if let Some(&kept) = kept_by_content.get(&content_key) {
+            let note = format!("identical copy at {} omitted", hit.file);
+            if !docs[kept].reasons.contains(&note) {
+                docs[kept].reasons.push(note);
+            }
+            continue;
+        }
+        kept_by_content.insert(content_key, docs.len());
+        docs.push(hit);
+    }
     docs.truncate(limit.max(1));
 
     let mut related_symbols: HashMap<(String, String, usize), RelatedDocSymbol> = HashMap::new();
@@ -530,10 +588,289 @@ pub fn find_stale_docs(
     }
 }
 
+/// Common words that carry no retrieval signal in a task description.
+const DOC_STOP_WORDS: &[&str] = &[
+    "a", "an", "the", "to", "of", "in", "on", "at", "by", "for", "from", "with", "into", "and",
+    "or", "but", "if", "so", "as", "is", "are", "was", "were", "be", "been", "being", "it", "its",
+    "this", "that", "these", "those", "there", "here", "we", "you", "they", "me", "my", "our",
+    "your", "their", "them", "us", "do", "does", "did", "not", "no", "can", "could", "should",
+    "would", "will", "may", "might", "must", "need", "want", "have", "has", "had", "also", "any",
+    "all", "some", "each", "before", "after", "then", "than", "when", "where", "what", "which",
+    "who", "how", "why", "about", "just", "only", "very", "more", "most", "other", "such", "like",
+    "make", "sure", "please", "give", "show", "get", "let", "am", "out", "up",
+];
+
+/// Fold a plural onto its singular so `policies` matches `policy` and `tests`
+/// matches `test`. Deliberately small: no other suffixes are stripped.
+fn fold_word(word: &str) -> String {
+    if word.len() > 4 && word.ends_with("ies") {
+        return format!("{}y", &word[..word.len() - 3]);
+    }
+    if word.len() > 3
+        && word.ends_with('s')
+        && !word.ends_with("ss")
+        && !word.ends_with("us")
+        && !word.ends_with("is")
+    {
+        return word[..word.len() - 1].to_string();
+    }
+    word.to_string()
+}
+
+/// Whole words of `text`, lower-cased, stop words removed, plurals folded.
+fn term_words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|part| part.len() >= 2)
+        .map(str::to_ascii_lowercase)
+        .filter(|part| !DOC_STOP_WORDS.contains(&part.as_str()))
+        .map(|part| fold_word(&part))
+}
+
+fn query_terms(query: &str) -> Vec<String> {
+    let mut terms: Vec<String> = term_words(query).collect();
+    terms.sort();
+    terms.dedup();
+    terms
+}
+
+/// Word sets for one doc node, built once per query.
+struct DocTerms {
+    /// Words of the heading and of the file path's segments.
+    title: HashSet<String>,
+    body: HashSet<String>,
+    /// Body length in words, for length normalisation.
+    body_len: usize,
+    /// Identity of the node's content, for returning identical copies once.
+    content_key: u64,
+}
+
+fn doc_terms(node: &GraphNode) -> DocTerms {
+    use std::hash::{Hash, Hasher};
+    let title = term_words(&node.name)
+        .chain(term_words(&node.file))
+        .collect();
+    let body_words: Vec<String> = term_words(&node.body).collect();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    node.kind.short_code().hash(&mut hasher);
+    node.name.hash(&mut hasher);
+    node.body.trim().hash(&mut hasher);
+    DocTerms {
+        title,
+        body_len: body_words.len(),
+        body: body_words.into_iter().collect(),
+        content_key: hasher.finish(),
+    }
+}
+
+/// Weight each query term by how rare it is across the doc nodes (BM25 IDF),
+/// normalised so the rarest present term weighs 1.0. Terms no doc contains are
+/// dropped. A long agent prompt is mostly common words; this is what keeps
+/// those words from outscoring the one rare term that names the rule.
+fn query_term_weights(terms: &[String], docs: &[DocTerms]) -> Vec<(String, f64)> {
+    let total = docs.len() as f64;
+    let mut weights: Vec<(String, f64)> = terms
+        .iter()
+        .filter_map(|term| {
+            let df = docs
+                .iter()
+                .filter(|doc| doc.title.contains(term) || doc.body.contains(term))
+                .count();
+            if df == 0 {
+                return None;
+            }
+            let df = df as f64;
+            Some((term.clone(), ((total - df + 0.5) / (df + 0.5) + 1.0).ln()))
+        })
+        .collect();
+    let max = weights.iter().map(|(_, w)| *w).fold(0.0_f64, f64::max);
+    if max > 0.0 {
+        for (_, weight) in &mut weights {
+            *weight /= max;
+        }
+    }
+    weights
+}
+
+/// Identifiers and source paths written in the task text, kept only when they
+/// name code the graph actually has.
+fn query_code_anchors(query: &str, code_names: &HashSet<String>) -> (Vec<String>, Vec<String>) {
+    const SOURCE_EXTENSIONS: &[&str] = &[
+        ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".java", ".cs", ".cpp", ".h",
+    ];
+    let mut symbols = Vec::new();
+    let mut files = Vec::new();
+    for raw in query.split_whitespace() {
+        let token = raw.trim_matches(|ch: char| {
+            !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '.' | '/' | ':' | '(' | ')')
+        });
+        let token = token.trim_end_matches(['.', ':', ',']);
+        let token = match token.find('(') {
+            Some(open) => &token[..open],
+            None => token,
+        };
+        if token.is_empty() {
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        if SOURCE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
+            files.push(token.to_string());
+            continue;
+        }
+        let code_shaped = token.contains('_')
+            || token.contains('.')
+            || token.contains("::")
+            || token.chars().skip(1).any(|ch| ch.is_ascii_uppercase());
+        if !code_shaped {
+            continue;
+        }
+        for candidate in [Some(token), token.rsplit(['.', ':']).next()]
+            .into_iter()
+            .flatten()
+        {
+            if code_names.contains(&candidate.to_ascii_lowercase()) {
+                symbols.push(candidate.to_string());
+            }
+        }
+    }
+    symbols.sort();
+    symbols.dedup();
+    files.sort();
+    files.dedup();
+    (symbols, files)
+}
+
+/// Ranking prior from the document's type, using the doc layout the repo
+/// templates prescribe: architecture and functional specs state the rules a
+/// change must respect; templates, plans and progress logs describe process
+/// or intended work and are often stale.
+fn doc_type_prior(file: &str, heading: &str) -> (f64, &'static str) {
+    let lower = file.to_ascii_lowercase().replace('\\', "/");
+    let segments: Vec<&str> = lower.split('/').collect();
+    let dirs = &segments[..segments.len().saturating_sub(1)];
+    let file_name = segments.last().copied().unwrap_or("");
+    let heading = heading.to_ascii_lowercase();
+    if dirs
+        .iter()
+        .any(|dir| matches!(*dir, "templates" | "template"))
+    {
+        return (0.5, "template");
+    }
+    if heading.contains("progress log")
+        || heading.contains("changelog")
+        || heading.contains("change log")
+        || file_name.starts_with("changelog")
+    {
+        return (0.5, "progress log");
+    }
+    let stem = file_name.split('.').next().unwrap_or(file_name);
+    if dirs
+        .iter()
+        .any(|dir| matches!(*dir, "plans" | "plan" | "roadmap"))
+        || matches!(stem, "plans" | "plan" | "roadmap" | "todo")
+    {
+        return (0.7, "plan");
+    }
+    // A file named for the rules it states is a spec wherever it sits.
+    if ["rules", "requirements", "invariants", "spec"]
+        .iter()
+        .any(|word| stem.split(['-', '_']).any(|part| part == *word))
+    {
+        return (1.25, "spec");
+    }
+    if dirs.iter().any(|dir| {
+        matches!(
+            *dir,
+            "architecture"
+                | "functional"
+                | "spec"
+                | "specs"
+                | "design"
+                | "adr"
+                | "adrs"
+                | "decisions"
+        )
+    }) {
+        return (1.25, "spec");
+    }
+    // User instructions: how to operate the product, not the rules a change
+    // must respect.
+    if dirs.iter().any(|dir| {
+        matches!(
+            *dir,
+            "manual" | "manuals" | "user-guide" | "user-guides" | "how-to" | "howto" | "tutorials"
+        )
+    }) {
+        return (0.8, "manual");
+    }
+    (1.0, "")
+}
+
+/// Path segments naming a translation (`docs/ja/`, `docs/zh-cn/`).
+const LOCALE_SEGMENTS: &[&str] = &[
+    "ar", "bn", "cs", "de", "es", "fa", "fr", "he", "hi", "id", "it", "ja", "ko", "nl", "pl", "pt",
+    "pt-br", "ru", "sv", "th", "tr", "uk", "vi", "zh", "zh-cn", "zh-hans", "zh-hant", "zh-tw",
+];
+
+/// Directories whose Markdown sits beside code rather than documenting the
+/// project: prompt templates, example READMEs, test fixtures, vendored code.
+const BESIDE_CODE_SEGMENTS: &[&str] = &[
+    "src",
+    "lib",
+    "examples",
+    "example",
+    "samples",
+    "sample",
+    "tests",
+    "test",
+    "node_modules",
+    "vendor",
+    "third_party",
+];
+
+/// Ranking prior from where a doc sits relative to the project's own
+/// documentation. A translated copy of a doc that exists in the original
+/// language, a generated API page (mkdocstrings `::: module` directives), and
+/// Markdown living beside code all match a request's words without being
+/// the doc that governs it. They are demoted, not removed: when nothing else
+/// matches they still answer.
+fn doc_location_prior(file: &str, body: &str, doc_files: &HashSet<&str>) -> (f64, &'static str) {
+    let lower = file.to_ascii_lowercase().replace('\\', "/");
+    let segments: Vec<&str> = lower.split('/').collect();
+    let dirs = &segments[..segments.len().saturating_sub(1)];
+    for (index, dir) in dirs.iter().enumerate() {
+        if LOCALE_SEGMENTS.contains(dir) {
+            let original: Vec<&str> = file
+                .split('/')
+                .enumerate()
+                .filter(|(at, _)| *at != index)
+                .map(|(_, part)| part)
+                .collect();
+            if doc_files.contains(original.join("/").as_str()) {
+                return (0.25, "translated copy");
+            }
+        }
+    }
+    if body
+        .lines()
+        .any(|line| line.trim_start().starts_with(":::"))
+    {
+        return (0.3, "generated reference page");
+    }
+    let in_docs_tree = dirs
+        .iter()
+        .any(|dir| matches!(*dir, "docs" | "doc" | "documentation"));
+    if !in_docs_tree && dirs.iter().any(|dir| BESIDE_CODE_SEGMENTS.contains(dir)) {
+        return (0.4, "Markdown beside code");
+    }
+    (1.0, "")
+}
+
 fn score_doc_node(
     graph: &CodeGraph,
     node: &GraphNode,
-    query_tokens: &[String],
+    terms: &DocTerms,
+    weights: &[(String, f64)],
+    avg_body_len: f64,
     anchor_files: &HashSet<String>,
     anchor_symbols: &HashSet<String>,
 ) -> (f64, Vec<String>) {
@@ -543,18 +880,20 @@ fn score_doc_node(
         0.1
     };
     let mut reasons = Vec::new();
-    let name_lower = node.name.to_lowercase();
-    let file_lower = node.file.to_lowercase();
-    let body_lower = node.body.to_lowercase();
 
+    // BM25-style length normalisation: a long section (a progress log, a
+    // whole document) containing many common words must not outrank a short
+    // section that states the rule.
+    let length_norm =
+        (1.0 / (0.25 + 0.75 * (terms.body_len as f64 / avg_body_len))).clamp(0.2, 1.5);
     let mut title_hits = 0;
     let mut body_hits = 0;
-    for token in query_tokens {
-        if name_lower.contains(token) || file_lower.contains(token) {
-            score += 2.5;
+    for (term, weight) in weights {
+        if terms.title.contains(term) {
+            score += 2.5 * weight;
             title_hits += 1;
-        } else if body_lower.contains(token) {
-            score += 0.9;
+        } else if terms.body.contains(term) {
+            score += 0.9 * weight * length_norm;
             body_hits += 1;
         }
     }
@@ -604,8 +943,14 @@ fn score_doc_node(
         reasons.push(format!("referenced by {} other doc node(s)", backlinks));
     }
 
-    if query_tokens.is_empty() && file_anchor_hits == 0 && symbol_anchor_hits == 0 {
+    if title_hits == 0 && body_hits == 0 && file_anchor_hits == 0 && symbol_anchor_hits == 0 {
         score = 0.0;
+    }
+
+    let (prior, doc_type) = doc_type_prior(&node.file, &node.name);
+    if score > 0.0 && prior != 1.0 {
+        score *= prior;
+        reasons.push(format!("{doc_type} document (x{prior})"));
     }
 
     (score, reasons)
@@ -999,17 +1344,6 @@ fn truncate(value: &str, max_len: usize) -> String {
 fn is_doc_node(node: &GraphNode) -> bool {
     matches!(node.kind, SymbolKind::Document | SymbolKind::Section)
         || node.language == Language::Markdown
-}
-
-fn tokenize(value: &str) -> Vec<String> {
-    let mut tokens: Vec<String> = value
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
-        .map(|part| part.trim().to_lowercase())
-        .filter(|part| part.len() >= 2)
-        .collect();
-    tokens.sort();
-    tokens.dedup();
-    tokens
 }
 
 fn normalize_anchor(value: &str) -> String {

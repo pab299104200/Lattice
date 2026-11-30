@@ -64,15 +64,20 @@ The installer configures a lightweight MCP proxy that starts or reuses the local
 
 ONNX Runtime executes Lattice's local `all-MiniLM-L6-v2` embedding model. Embeddings help match natural-language questions to code whose identifiers use different wording. Inference runs locally; the runtime is not a coding agent or a cloud API.
 
-Install the checksum-verified model and tokenizer once per user:
+Semantic search is optional. `lattice install` checks whether the embedding model and ONNX Runtime are installed. If either is missing and the install runs in a terminal, it describes the feature (what it does, what it downloads, what it costs) and asks `Enable semantic search now? [y/N]`. A non-interactive install never prompts or downloads; it prints how to enable the feature later. To decide without the question:
 
 ```bash
-lattice install --with-embeddings
+lattice install --with-embeddings   # install the model and ONNX Runtime, no question
+lattice install --no-embeddings     # skip semantic search, no question
 ```
 
-The model lives at `~/.lattice/models/all-minilm-l6-v2-1110a243/`, or the complete bundle directory selected by `LATTICE_EMBEDDING_MODEL_DIR`. Repeating installation verifies and reuses a valid bundle. Downloads are staged and checked before activation.
+What is installed, once per user, each checksum-verified before activation:
+- The model and tokenizer at `~/.lattice/models/all-minilm-l6-v2-1110a243/` (about 87 MB), or the directory in `LATTICE_EMBEDDING_MODEL_DIR`.
+- ONNX Runtime 1.23.2 at `~/.lattice/onnxruntime/1.23.2/` (about 15-30 MB): the native library from Microsoft's official `onnxruntime` wheel on PyPI, pinned for macOS (arm64, x64), Linux (x64, arm64) and Windows (x64). Override the directory with `LATTICE_ONNX_RUNTIME_DIR`. Extraction uses `unzip` (macOS, Linux) or `tar` (Windows).
 
-**The model installer does not install the ONNX Runtime shared library.** Install a compatible native runtime separately. Lattice has been exercised with ONNX Runtime 1.23.2. Use the archive matching the executable's operating system and architecture from the [official runtime release](https://github.com/microsoft/onnxruntime/releases/tag/v1.23.2).
+The daemon looks for ONNX Runtime in this order: `ORT_DYLIB_PATH`, a library beside the `lattice` executable, then `~/.lattice/onnxruntime/1.23.2/`. Restart the daemon after enabling semantic search.
+
+On other platforms, or to use your own runtime build, install ONNX Runtime manually as below and set `ORT_DYLIB_PATH`.
 
 #### macOS (Apple Silicon)
 
@@ -92,6 +97,26 @@ Install the official archive into a persistent user directory and check its publ
 )
 export ORT_DYLIB_PATH="$HOME/.local/share/lattice/onnxruntime/onnxruntime-osx-arm64-1.23.2/lib/libonnxruntime.1.23.2.dylib"
 ```
+
+If the GitHub release download returns 404, the same native library ships in Microsoft's official `onnxruntime` wheel on PyPI. A wheel is a zip archive; only the library is extracted, and Python is not used at runtime. The SHA-256 below is the one PyPI publishes for this file (`https://pypi.org/pypi/onnxruntime/1.23.2/json`):
+
+```bash
+(
+  set -eu
+  runtime_dir="$HOME/.local/share/lattice/onnxruntime/pypi-1.23.2"
+  mkdir -p "$runtime_dir"
+  cd "$runtime_dir"
+  curl --fail --location --output ort.whl \
+    https://files.pythonhosted.org/packages/1b/9e/f748cd64161213adeef83d0cb16cb8ace1e62fa501033acdd9f9341fff57/onnxruntime-1.23.2-cp312-cp312-macosx_13_0_arm64.whl
+  echo 'b8f029a6b98d3cf5be564d52802bb50a8489ab73409fa9db0bf583eabb7c2321  ort.whl' \
+    | shasum -a 256 -c -
+  unzip -o -j ort.whl 'onnxruntime/capi/libonnxruntime*.dylib' -d lib
+  rm ort.whl
+)
+export ORT_DYLIB_PATH="$HOME/.local/share/lattice/onnxruntime/pypi-1.23.2/lib/libonnxruntime.1.23.2.dylib"
+```
+
+The same approach works on other platforms with the matching wheel from the PyPI file list and its published hash; the library is under `onnxruntime/capi/` in every wheel.
 
 #### Linux (x64)
 
@@ -160,7 +185,7 @@ lattice status --workspace /path/to/project --scope index --json
 
 On Windows, use your project path, such as `C:\Projects\Beacon`, and reopen the terminal or desktop client after setting the user environment. A Windows service requires its own launch environment. Coordinate daemon restarts with other workspace users; installing the library does not restart Lattice automatically.
 
-Full-graph background vector synchronization is opt-in: set `LATTICE_ENABLE_BACKGROUND_VECTOR_SYNC=1` in the daemon environment to enable it. It adds indexing work, particularly on large repositories. A loaded runtime alone does not establish that every source file has a vector. See [embedding provisioning](docs/architecture/2026-08-13-embedding-provisioning.md) and [embedding storage](docs/embedding-storage.md).
+Background vector synchronization is on by default when an embedding model and ONNX Runtime are installed. The first sync embeds every symbol in the background after the graph is ready (about 7 minutes of CPU for a 1,500-file repository); queries are answered meanwhile and other workspaces keep indexing. Later syncs, including every daemon restart, re-embed only files whose content changed (under a second when nothing changed). Set `LATTICE_ENABLE_BACKGROUND_VECTOR_SYNC=0` to turn it off. A loaded runtime alone does not establish that every source file has a vector. See [embedding provisioning](docs/architecture/2026-08-13-embedding-provisioning.md) and [embedding storage](docs/embedding-storage.md).
 
 ## Use Lattice
 
@@ -212,7 +237,9 @@ When Lattice is unavailable, continue with direct inspection and record the limi
 
 Workflow responses support `budget` values `tiny`, `compact`, and `full`, an approximate `max_tokens` cap, `wire_format` values `standard` and `dense`, and `render` values `markdown` and `json`. Tool-specific `mode` selects the operation; use the live MCP schema for its accepted values.
 
-Responses expose budget and truncation metadata, ranking evidence, and guidance about when direct search is more useful. A `context_handle` and `suggested_expand` let an agent request focused follow-up context through `context` with `mode=expand`. Handles persist across restarts but remain subject to expiry, workspace epochs, authority, and current memory lifecycle checks.
+Responses expose budget and truncation metadata, ranking evidence, and guidance about when direct search is more useful.
+
+`prepare_change` states how far to trust its answer in `confidence`. `exact` means a symbol the request names, or text it quotes verbatim, was found and leads, at the line grep would report. `strong` means the top file is in the top three of both independent rankings, by symbol names and by file text. `weak` means the two disagree, and `none` means no code matched. For `weak` and `none`, Lattice also runs that search itself, in-process over the indexed files (no shell, no `rg` dependency), and returns the result in `search_fallback`: the equivalent `rg` command, the words searched, how many files were searched, and the files ranked by how many of the words they contain, with their matching lines. The default Markdown shows it under "Search results". Every listed item carries the reason it was included. On the Eagle evaluation, `exact` answers had the right file first 70% of the time and in the top five every time; `strong` answers 46% and 80%; `weak` answers 0% and 40%. With the search results included, the right file was in the answer or the results for 8 of 11 `weak` answers, up from 5. `context` and `search` answer exact lookups the same way: definitions of named symbols, then local definitions, then verbatim text, including text outside any symbol. A `context_handle` and `suggested_expand` let an agent request focused follow-up context through `context` with `mode=expand`. Handles persist across restarts but remain subject to expiry, workspace epochs, authority, and current memory lifecycle checks.
 
 A workflow can include a complete applicable lesson, its identity, trust metadata, and delivery receipt when they fit. If they cannot fit, the lesson is withheld with an explicit retrieval path. Persisted navigation handles retain scoped references instead of copied lesson payloads. Ranking diagnostics describe retrieval-time decisions; they do not verify or renew a memory.
 
@@ -325,7 +352,7 @@ An ordinary Git repository owns its shared storage in the primary checkout's `.l
 | Checkout cache | `checkouts/<checkout-id>/cache/`: graph, vectors, ANN accelerator, and navigation handles |
 | Checkout event history | Event database and snapshots outside the disposable cache bundle |
 | Telemetry | Repository-owned `adoption_metrics.sqlite3` |
-| User assets | Shared model bundle and separately installed ONNX Runtime |
+| User assets | Shared model bundle and ONNX Runtime under `~/.lattice/` (optional) |
 
 SQLite is the local persistence layer. Graph snapshots, exact vector storage, and ANN accelerators have distinct recovery roles. A damaged ANN accelerator can be reconstructed from SQLite vectors. Durable memory open failures never silently replace the database with an empty store.
 
@@ -404,11 +431,13 @@ Every workspace with a connected agent gets a shard, so there is no count to tun
 | `LATTICE_MAX_LOADED_SHARDS` | Unset: no ceiling. Overrides `max_loaded_shards` in the daemon settings file for one daemon start only. Invalid values stop the daemon |
 | `LATTICE_CONNECTED_IDLE_SECS` | `600`; how long a connected workspace must be silent before it may be unloaded to make room |
 | `LATTICE_WORKSPACE_IDLE_TTL_SECS` | `1800`; grace period before a workspace with no connection is unloaded |
+| `LATTICE_BOOTSTRAP_WAIT_SECS` | `30`; how long a code-reading tool call waits for a workspace load in progress (a reload after an idle unload, or the first graph of a first index) before answering "not ready" or "indexing". Status and memory tools never wait |
 | `LATTICE_MAX_CONCURRENT_INDEX_JOBS` | `1`; shared indexing capacity |
 | `LATTICE_MATERIALIZATION_BUDGET_BYTES` | `2147483648`; logical materialization admission |
 | `LATTICE_USER_CACHE_BUDGET_BYTES` | `8589934592`; accounting across proven repository homes |
 | `LATTICE_DISPOSABLE_CACHE_BUDGET_BYTES` | `6442450944`; disposable class budget |
-| `LATTICE_ENABLE_BACKGROUND_VECTOR_SYNC` | Disabled; set `1` for full background vector sync |
+| `LATTICE_ENABLE_BACKGROUND_VECTOR_SYNC` | Enabled; set `0` to stop background semantic vector sync |
+| `LATTICE_SEMANTIC_FUSION` | Enabled; when stored vectors exist, `prepare_change` adds the embedding ranking as a third ranking beside symbol names and file text. Set `0` to disable |
 | `LATTICE_EMBEDDING_SUBPROCESS` | Disabled (experimental); set `1` to run the ONNX embedding engine in a recyclable child process so its memory arena stays out of the daemon's footprint. Falls back to the in-process engine on any child failure. Tune with `LATTICE_EMBEDDING_SUBPROCESS_RSS_LIMIT_MB` (default `1536`) and `LATTICE_EMBEDDING_SUBPROCESS_TIMEOUT_SECS` (default `30`) |
 | `LATTICE_LIFECYCLE_LOG_DIR` | `~/.lattice/logs`; process lifecycle log directory |
 

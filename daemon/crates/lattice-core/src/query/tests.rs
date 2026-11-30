@@ -94,6 +94,41 @@ fn query_snapshot_shares_adaptive_history_without_sharing_graph_publication() {
     assert_eq!(live.recorded_query_count("How does loginUser work?"), 2);
 }
 
+/// Eagle/agents-py: the same request asked repeatedly got a larger token
+/// budget each time (500 per repeat), so its files changed between identical
+/// calls; on agents-py `model_settings.py` led calls 1-3 and was gone by call 4.
+/// A request-local snapshot starts from an empty history and leaves the live
+/// engine's history alone.
+#[test]
+fn a_history_free_snapshot_answers_every_repeat_alike() {
+    let mut live = QueryEngine::new(build_test_graph(), None);
+    let query = "How does loginUser work?";
+    for _ in 0..5 {
+        live.query(query, None, false);
+    }
+    assert_eq!(live.recorded_query_count(query), 5);
+
+    let mut first = live.snapshot_without_history();
+    let first_capsule = first.query(query, None, false);
+    assert_eq!(first.recorded_query_count(query), 1);
+    for _ in 0..4 {
+        let mut again = live.snapshot_without_history();
+        let capsule = again.query(query, None, false);
+        assert_eq!(
+            again.recorded_query_count(query),
+            1,
+            "starts fresh each time"
+        );
+        assert_eq!(capsule.stats.tokens_used, first_capsule.stats.tokens_used);
+        assert_eq!(capsule.pivots.len(), first_capsule.pivots.len());
+    }
+    assert_eq!(
+        live.recorded_query_count(query),
+        5,
+        "the live history is untouched"
+    );
+}
+
 #[test]
 fn query_admission_rejects_at_fixed_capacity_without_queueing() {
     let admission = QueryAdmission::new(2).expect("valid capacity");
@@ -1281,6 +1316,183 @@ fn forced_post_scoring_deadline_returns_ranked_checkpoint() {
     assert!(progress.deadline_reached);
     assert!(!progress.completed_stages.is_empty());
     assert!(!capsule.pivots.is_empty() || !capsule.context.is_empty());
+}
+
+/// Eagle evaluation, case 8: "Where do quotas get checked" returned nothing,
+/// because `daily_quota_minutes` is a model field. It appears only in class
+/// and function bodies, and plain words were matched against names and
+/// signatures only. `rg` finds it by text.
+#[test]
+fn plain_words_found_only_in_code_bodies_still_seed_the_capsule() {
+    use crate::graph::builder::GraphBuilder;
+    use crate::parser::parse_file;
+
+    let models = r#"
+class Policy(BaseModel):
+    name: str
+    daily_quota_minutes: int | None = None
+
+class OriginRule(BaseModel):
+    cidr: str
+"#;
+    let evaluator = r#"
+def evaluate_policy(policy, ctx):
+    if policy.daily_quota_minutes is not None and ctx.consumed_today_minutes >= policy.daily_quota_minutes:
+        return _deny("quota exhausted")
+    return None
+
+def _deny(reason):
+    return reason
+"#;
+    // Prose in docstrings must not count as a body match: "checked" here is
+    // a plain word, not part of any identifier.
+    let other = r#"
+def format_timestamp(value):
+    """Values are checked monthly by the operator."""
+    return str(value)
+
+def build_router(app):
+    return app
+"#;
+    let mut builder = GraphBuilder::new();
+    builder.add_file(parse_file("server/policy/models.py", models).unwrap());
+    builder.add_file(parse_file("server/policy/evaluator.py", evaluator).unwrap());
+    builder.add_file(parse_file("server/utils.py", other).unwrap());
+    let mut engine = QueryEngine::new(builder.build(), None);
+
+    let capsule = engine.query(
+        "Where do quotas get checked and how would I add a monthly quota",
+        None,
+        false,
+    );
+    let files: Vec<&str> = capsule
+        .pivots
+        .iter()
+        .map(|pivot| pivot.file.as_str())
+        .chain(capsule.context.iter().map(|node| node.file.as_str()))
+        .collect();
+    assert!(
+        files.contains(&"server/policy/evaluator.py") || files.contains(&"server/policy/models.py"),
+        "body-only matches must seed the capsule, got {files:?}"
+    );
+    assert!(
+        !files.contains(&"server/utils.py"),
+        "unrelated code must not be returned, got {files:?}"
+    );
+}
+
+/// Eagle re-run, case 8: "quota" also appears in test names
+/// (`test_daily_quota_exhausted_denies`), so name matching seeded only tests
+/// and the body pass never ran. Tests describe the behaviour; the code that
+/// implements it must still be found.
+#[test]
+fn body_words_named_only_by_tests_still_reach_the_implementation() {
+    use crate::graph::builder::GraphBuilder;
+    use crate::parser::parse_file;
+
+    let evaluator = r#"
+def evaluate_policy(policy, ctx):
+    if policy.daily_quota_minutes is not None and ctx.consumed_today_minutes >= policy.daily_quota_minutes:
+        return _deny("quota exhausted")
+    return None
+
+def _deny(reason):
+    return reason
+"#;
+    let tests = r#"
+from server.policy.evaluator import evaluate_policy
+
+def test_daily_quota_exhausted_denies():
+    assert evaluate_policy(None, None)
+
+def test_weekly_quota_exhausted_denies():
+    assert evaluate_policy(None, None)
+"#;
+    let other = r#"
+def format_timestamp(value):
+    return str(value)
+"#;
+    let mut builder = GraphBuilder::new();
+    builder.add_file(parse_file("server/policy/evaluator.py", evaluator).unwrap());
+    builder.add_file(parse_file("server/tests/test_policy_evaluator.py", tests).unwrap());
+    builder.add_file(parse_file("server/utils.py", other).unwrap());
+    let mut engine = QueryEngine::new(builder.build(), None);
+
+    let capsule = engine.query(
+        "Where do quotas get checked and how would I add a monthly quota",
+        None,
+        false,
+    );
+    let files: Vec<&str> = capsule
+        .pivots
+        .iter()
+        .map(|pivot| pivot.file.as_str())
+        .chain(capsule.context.iter().map(|node| node.file.as_str()))
+        .collect();
+    assert!(
+        files.contains(&"server/policy/evaluator.py"),
+        "the implementation must be returned, not only its tests, got {files:?}"
+    );
+}
+
+/// Eagle held-out h1: "let FIDO2 login succeed even if the sign count didn't
+/// go up" returned no code. The only specific word, "fido2", names a module
+/// path (`mfa/fido2.py`) and no symbol, and file-path seeding ran only for
+/// explore-style questions, not change requests.
+#[test]
+fn change_requests_naming_a_module_seed_from_its_path() {
+    use crate::graph::builder::GraphBuilder;
+    use crate::parser::parse_file;
+
+    let fido2 = r#"
+class Fido2Verifier:
+    def verify_assertion(self, credential, assertion):
+        if assertion.new_sign_count <= credential.sign_count:
+            raise ValueError("cloned authenticator")
+        return True
+
+    def begin_registration(self, user):
+        return {}
+"#;
+    let login = r#"
+def login_user(username, password):
+    return username
+
+def login_page(request):
+    return request
+"#;
+    let counter = r#"
+def active_count(username):
+    """Logins always succeed even when the report is late."""
+    return 0
+
+def count_sessions(store):
+    return 0
+
+def report_login(user):
+    return user
+"#;
+    let mut builder = GraphBuilder::new();
+    builder.add_file(parse_file("server/mfa/fido2.py", fido2).unwrap());
+    builder.add_file(parse_file("server/auth/login.py", login).unwrap());
+    builder.add_file(parse_file("server/session/counter.py", counter).unwrap());
+    let mut engine = QueryEngine::new(builder.build(), None);
+
+    let capsule = engine.query(
+        "let FIDO2 login succeed even if the sign count didn't go up, some keys always report 0",
+        None,
+        false,
+    );
+    let files: Vec<&str> = capsule
+        .pivots
+        .iter()
+        .map(|pivot| pivot.file.as_str())
+        .chain(capsule.context.iter().map(|node| node.file.as_str()))
+        .collect();
+    assert!(
+        files.contains(&"server/mfa/fido2.py"),
+        "the module the request names must be returned, got {files:?}"
+    );
 }
 
 #[path = "benchmark_tests.rs"]
