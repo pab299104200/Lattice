@@ -703,7 +703,7 @@ fn query_code_anchors(query: &str, code_names: &HashSet<String>) -> (Vec<String>
         let token = raw.trim_matches(|ch: char| {
             !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '.' | '/' | ':' | '(' | ')')
         });
-        let token = token.trim_end_matches(|ch: char| matches!(ch, '.' | ':' | ','));
+        let token = token.trim_end_matches(['.', ':', ',']);
         let token = match token.find('(') {
             Some(open) => &token[..open],
             None => token,

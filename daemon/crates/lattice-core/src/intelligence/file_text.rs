@@ -149,6 +149,13 @@ fn is_doc_node(node: &GraphNode) -> bool {
 
 /// Rank non-test, non-doc code files by the request words their text uses.
 /// Files sharing no request word are not returned.
+/// A file, every word its symbols use, and each symbol with its own words.
+type FileWords<'a> = (
+    &'a str,
+    HashSet<String>,
+    Vec<(&'a GraphNode, HashSet<String>)>,
+);
+
 pub fn rank_files_by_text(graph: &CodeGraph, query: &str, limit: usize) -> Vec<FileTextHit> {
     let words = query_words(query);
     if words.is_empty() || limit == 0 {
@@ -166,8 +173,7 @@ pub fn rank_files_by_text(graph: &CodeGraph, query: &str, limit: usize) -> Vec<F
             .push(node);
     }
 
-    let mut files: Vec<(&str, HashSet<String>, Vec<(&GraphNode, HashSet<String>)>)> =
-        Vec::with_capacity(nodes_by_file.len());
+    let mut files: Vec<FileWords<'_>> = Vec::with_capacity(nodes_by_file.len());
     for (file, nodes) in nodes_by_file {
         let mut file_words = HashSet::new();
         text_words(file, &mut file_words);

@@ -274,14 +274,14 @@ pub(crate) async fn persist_incremental_cache(
     incremental: IncrementalIndexResult,
 ) -> Option<IncrementalIndexResult> {
     match persist_incremental_cache_outcome(graph_store, incremental).await {
-        PersistOutcome::Published(incremental) => Some(incremental),
+        PersistOutcome::Published(incremental) => Some(*incremental),
         PersistOutcome::BaseChanged | PersistOutcome::Failed => None,
     }
 }
 
 /// How publishing a generation ended.
 pub(crate) enum PersistOutcome {
-    Published(IncrementalIndexResult),
+    Published(Box<IncrementalIndexResult>),
     /// Built from committed parses whose Git base or source changed before
     /// publication. A rebuild from worktree sources does not depend on Git
     /// state and can publish.
@@ -375,7 +375,7 @@ pub(crate) async fn persist_incremental_cache_checked(
                         Err(error) => tracing::warn!(%error, "could not revalidate Git base; refusing base manifest publication"),
                     }
                 }
-                PersistOutcome::Published(incremental)
+                PersistOutcome::Published(Box::new(incremental))
             },
             Err(error) => {
                 tracing::error!(%error, "Graph and manifest commit failed; keeping previously published generation");

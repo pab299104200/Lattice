@@ -55,7 +55,7 @@ fn files_containing_more_of_the_requests_words_rank_first_with_their_lines() {
             .files
             .iter()
             .position(|hit| hit.file.contains("/tests/"))
-            .map_or(true, |test| test > 0),
+            .is_none_or(|test| test > 0),
         "implementation before tests: {result:?}"
     );
 }

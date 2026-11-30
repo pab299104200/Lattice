@@ -12508,6 +12508,7 @@ fn task_targets_docs(task: &str, entry_files: &[String]) -> bool {
 /// Reorder a bundle's files and symbols by reciprocal rank fusion of its own
 /// file order and the text ranking.
 /// Files outside one list get only the other list's term.
+#[cfg(test)]
 fn fuse_bundle_with_text_ranking(
     bundle: &mut lattice_core::intelligence::TaskBundle,
     text_ranked: &[&str],
@@ -12861,7 +12862,8 @@ fn fill_missing_evidence(
 ///   (symbol names and file text);
 /// - `weak`: there are results but the two rankings disagree on the top;
 /// - `none`: no code was found.
-/// `weak` and `none` carry a grep command for the request's rarest words.
+///
+/// Every level but `exact` carries a grep command for the request's words.
 fn answer_confidence(
     bundle: &lattice_core::intelligence::TaskBundle,
     name_ranked: &[String],
@@ -16618,6 +16620,46 @@ mod tests {
         assert!(text.contains("### Search results"), "{text}");
         assert!(text.contains("### Working set"), "{text}");
         assert!(text.len() <= 2_000, "{} bytes:\n{text}", text.len());
+    }
+
+    /// The largest real default answer reached 1,983 bytes once the Index
+    /// line was added; the 2,000-byte contract was only checked by tests.
+    /// Rendering now enforces it: lines are dropped from the end of the
+    /// working set, then the search results, and a note says where the rest is.
+    #[test]
+    fn the_default_markdown_never_exceeds_two_thousand_bytes() {
+        let long_path = |i: usize| {
+            format!("server/src/mfa_auth_server/subsystem_{i}/module_with_a_much_longer_descriptive_name.py")
+        };
+        let value = json!({
+            "overview": "o".repeat(400),
+            "confidence": {"level": "weak", "reason": "r".repeat(300), "fallback": "rg -i -c -e 'a'"},
+            "index": {"source": "working tree", "branch": "feature/a-very-long-branch-name-for-testing", "commit": "abc1234", "updated_s_ago": 3, "pending": 9, "pending_files": [long_path(90), long_path(91), long_path(92)]},
+            "docs": (0..3).map(|i| json!({"file": format!("docs/functional/document-{i}.md"), "symbol": "1.2 A fairly long governing section heading that names the rule and keeps going"})).collect::<Vec<_>>(),
+            "search_fallback": {
+                "ran": format!("rg -i -c {}", (0..30).map(|i| format!("-e 'word{i}'")).collect::<Vec<_>>().join(" ")),
+                "files_searched": 158,
+                "results": (0..5).map(|i| json!({
+                    "file": long_path(i),
+                    "words": ["handling", "blocking", "denial", "working", "today"],
+                    "lines": [{"line": 71, "text": "x".repeat(200)}],
+                })).collect::<Vec<_>>(),
+            },
+            "ranked_pivots": (0..6).map(|i| json!({"file": long_path(i + 10), "line": 82, "symbol": "IdentityResolver.resolve_identity_for_logon_with_a_long_name"})).collect::<Vec<_>>(),
+            "relevant_context": (0..8).map(|i| json!({"file": long_path(i + 20)})).collect::<Vec<_>>(),
+            "verification_commands": ["Run targeted test file server/tests/test_identity_resolver_long_name.py", "Run targeted test file server/tests/test_auth_session.py"],
+        });
+        let wrapped = super::wrap_workflow_tool_result(value, super::WorkflowRenderMode::Markdown);
+        let text = wrapped["content"][0]["text"].as_str().expect("text");
+        assert!(text.len() <= 2_000, "{} bytes:\n{text}", text.len());
+        assert!(
+            text.contains("### Summary") && text.contains("- Index:"),
+            "{text}"
+        );
+        assert!(
+            text.contains("render: \"json\""),
+            "says where the rest is: {text}"
+        );
     }
 
     #[test]
@@ -21712,11 +21754,73 @@ fn wrap_workflow_tool_result(value: Value, render: WorkflowRenderMode) -> Value 
             let search_results = markdown_search_fallback_section(&value)
                 .map(|section| format!("\n\n{section}"))
                 .unwrap_or_default();
+            let core = fit_markdown_core(
+                &format!("{partial_warning}{freshness_banner}### Summary\n{summary}"),
+                &search_results,
+                &working_set,
+                MARKDOWN_DEFAULT_BYTES,
+            );
             wrap_text_result(format!(
-                "{partial_warning}{freshness_banner}### Summary\n{summary}{search_results}{working_set}{memory_section}{delivery_receipts}{delivery_degradation}"
+                "{core}{memory_section}{delivery_receipts}{delivery_degradation}"
             ))
         }
     }
+}
+
+/// The default Markdown answer's size contract, memory receipts aside.
+const MARKDOWN_DEFAULT_BYTES: usize = 2_000;
+const MARKDOWN_TRIMMED_NOTE: &str =
+    "\n- (Trimmed to the default size; `render: \"json\"` returns the full answer.)";
+
+/// Join the summary, search results and working set within `budget` bytes.
+/// Lines go from the end of the working set first, then the search results,
+/// then the summary (its Confidence and Index lines last), and a note says
+/// where the full answer is. Headings with no lines left go too.
+fn fit_markdown_core(summary: &str, search: &str, working: &str, budget: usize) -> String {
+    let joined = format!("{summary}{search}{working}");
+    if joined.len() <= budget {
+        return joined;
+    }
+    let lines = |text: &str| text.split('\n').map(str::to_string).collect::<Vec<_>>();
+    let mut sections = [lines(summary), lines(search), lines(working)];
+    let render = |sections: &[Vec<String>; 3]| {
+        let mut out = sections[0].join("\n");
+        for section in &sections[1..] {
+            let has_items = section
+                .iter()
+                .any(|line| !line.is_empty() && !line.starts_with("###"));
+            if has_items {
+                out.push_str(&section.join("\n"));
+            }
+        }
+        out.push_str(MARKDOWN_TRIMMED_NOTE);
+        out
+    };
+    let essential = |line: &str| {
+        line.starts_with("### ")
+            || line.starts_with("- Confidence:")
+            || line.starts_with("- Index:")
+    };
+    for index in [2, 1, 0] {
+        while render(&sections).len() > budget {
+            let Some(at) = sections[index].iter().rposition(|line| {
+                !line.is_empty() && !(index == 0 && essential(line)) && !line.starts_with("###")
+            }) else {
+                break;
+            };
+            sections[index].remove(at);
+        }
+    }
+    let mut out = render(&sections);
+    if out.len() > budget {
+        let mut cut = budget.saturating_sub(MARKDOWN_TRIMMED_NOTE.len());
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+        out.push_str(MARKDOWN_TRIMMED_NOTE);
+    }
+    out
 }
 
 /// Overview length in the default Markdown render; the working set below it

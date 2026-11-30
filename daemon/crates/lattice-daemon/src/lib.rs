@@ -6,6 +6,8 @@ pub(crate) mod disk_budget;
 pub mod hook_session_binding;
 pub(crate) mod hook_session_client;
 pub mod hook_session_registry;
+// The watcher and startup loop that call these live in the binary.
+#[allow(dead_code)]
 pub(crate) mod index_health;
 #[allow(dead_code)]
 pub(crate) mod index_work;
@@ -15,6 +17,7 @@ pub(crate) mod memory_retention_runtime;
 pub(crate) mod repo_state;
 pub(crate) mod resource_budget;
 pub mod rpc;
+#[allow(dead_code)]
 pub(crate) mod runtime_support;
 pub(crate) mod storage_operator;
 #[cfg(test)]

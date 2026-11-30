@@ -13,6 +13,7 @@ thread_local! {
     static DIRECTORY_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
 pub(crate) fn directory_syncs() -> usize {
     DIRECTORY_SYNCS.with(std::cell::Cell::get)
 }
