@@ -10,6 +10,7 @@ Why
 - The same pattern is in other repositories on this machine at the same time: Keystone 73 checkout copies (2.7 GB), cadres-jobs 26 (1.3 GB), Portal 9 (2.8 GB), Beacon 7 (1.9 GB), Synapse 12 (885 MB). In total `.lattice/` caches hold about 26 GB on a 460 GB disk that is 97% full.
 - The daemon (`~/.local/bin/lattice --daemon`, PID 82915, up 27 h) used 70 to 87% of a core continuously while sampled for 15 s, with files open only in the Portal and Keystone homes. Memory looked normal (190 to 545 MB RSS).
 - The Lattice MCP server failed to connect to the Relay session all day. Work continued by direct inspection.
+- 2026-12-10T23:53Z: Relay `checkouts/` grew back to 8 copies, 4.3 GB, within about 26 hours of the manual clear; disk fell to 5.9 GB free. Cleared again with the owner's OK while the daemon (PID 82915) still held files open in one copy. Portal's `.lattice/` is now 12 GB.
 
 Done when
 
