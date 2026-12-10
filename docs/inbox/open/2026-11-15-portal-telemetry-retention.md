@@ -12,6 +12,9 @@ Done when
 
 `lattice storage status --workspace /Users/pete/Cadres/portal` reports the telemetry database's real allocated bytes, and either a documented `lattice storage` verb or an automatic retention window keeps `adoption_metric_events` below a stated bound (for example 30 days or N rows) without losing the daily roll-ups in `capture_outcome_daily`.
 
+
+Update 2026-12-09 (Portal): still unresolved. In the Portal repository home, `.lattice/adoption_metrics.sqlite3` is 4.0 GB, and `.lattice/` as a whole has grown back to 12 GB (`checkouts` 2.8 GB, `embedding-objects` 2.3 GB, `history-object-cache.db` 999 MB, `symbol-bodies` 775 MB) three weeks after the derived caches were cut from 18 GB to 5.2 GB. So the derived caches also need a bound that holds without manual cleanup. Portal did not delete anything under `.lattice/`, because it is Lattice's state. Also observed this session: the Lattice MCP server failed to connect for the whole session, and the daemon refused enforcement requests ("predates enforcement or the session binding is invalid").
+
 Related
 
 docs/telemetry-storage.md, docs/operator-storage.md, docs/storage-lifecycle.md ("To reset derived data"). Also seen the same day: `storage cache plan` never completed an inventory cycle while the daemon was serving four workspaces, so the plan/apply path could not be used at all and the reset had to be done by hand per the lifecycle doc.
