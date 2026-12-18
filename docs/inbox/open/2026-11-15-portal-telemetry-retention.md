@@ -15,6 +15,9 @@ Done when
 
 Update 2026-12-09 (Portal): still unresolved. In the Portal repository home, `.lattice/adoption_metrics.sqlite3` is 4.0 GB, and `.lattice/` as a whole has grown back to 12 GB (`checkouts` 2.8 GB, `embedding-objects` 2.3 GB, `history-object-cache.db` 999 MB, `symbol-bodies` 775 MB) three weeks after the derived caches were cut from 18 GB to 5.2 GB. So the derived caches also need a bound that holds without manual cleanup. Portal did not delete anything under `.lattice/`, because it is Lattice's state. Also observed this session: the Lattice MCP server failed to connect for the whole session, and the daemon refused enforcement requests ("predates enforcement or the session binding is invalid").
 
+
+Update 2026-12-18 (Portal): still unresolved, and now pressing. The workstation disk reached 99% full (5.9 GiB free) during a Portal merge session. In the Portal repository home, `.lattice/` is 13 GB: `adoption_metrics.sqlite3` 4.0 GB, `checkouts` 3.4 GB, `embedding-objects` 2.4 GB, `history-object-cache.db` 1.4 GB, `symbol-bodies` 771 MB, `parsed-cache.db` 668 MB. Portal again deleted nothing under `.lattice/`. Also seen this session: `prepare_change` timed out or answered "no eligible published graph" for several Portal agents while the index refreshed.
+
 Related
 
 docs/telemetry-storage.md, docs/operator-storage.md, docs/storage-lifecycle.md ("To reset derived data"). Also seen the same day: `storage cache plan` never completed an inventory cycle while the daemon was serving four workspaces, so the plan/apply path could not be used at all and the reset had to be done by hand per the lifecycle doc.
